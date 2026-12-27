@@ -175,6 +175,21 @@ impl IdentificationBlock {
             custom_unfinalized_flags: LittleEndian::read_u16(&bytes[62..64]),
         })
     }
+
+    /// [`from_bytes`](Self::from_bytes) that also accepts the mark of a file
+    /// that was not finalized (`UnFinMF `). Returns whether the file is marked
+    /// as finished. Only for the repair: readers must refuse such a file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_unfinalized_bytes(bytes: &[u8]) -> Result<(Self, bool), MdfError> {
+        let Some(rest) = bytes.strip_prefix(b"UnFinMF ") else {
+            return Self::from_bytes(bytes).map(|id| (id, true));
+        };
+        let finished = [b"MDF     ", &rest[..rest.len().min(56)]].concat();
+        let mut id = Self::from_bytes(&finished)?;
+        id.file_identifier = "UnFinMF ".to_string();
+        Ok((id, false))
+    }
+
     /// Parse the textual version stored in the identification block.
     ///
     /// # Arguments

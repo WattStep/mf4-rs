@@ -598,6 +598,26 @@ impl<'a> VlsdStream<'a> {
         Ok(stream)
     }
 
+    /// The stream made of `sections`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_sections(sections: Vec<Section<'a>>) -> Self {
+        let mut stream = VlsdStream {
+            fragments: Vec::with_capacity(sections.len()),
+            starts: Vec::with_capacity(sections.len()),
+            len: 0,
+        };
+        sections.into_iter().for_each(|section| stream.push(section));
+        stream
+    }
+
+    /// Whether the entry at virtual `offset` lies within the stream. The
+    /// length of an entry in compressed data is not checked, only that it has one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_entry(&self, offset: u64) -> bool {
+        offset.checked_add(4).is_some_and(|end| end <= self.len)
+            && (!self.is_uncompressed() || self.entry(offset).is_ok())
+    }
+
     /// Length of the stream.
     pub(crate) fn len(&self) -> u64 {
         self.len

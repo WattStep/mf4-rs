@@ -428,6 +428,23 @@ pub struct ReadOptions {
     pub raw: bool,
 }
 
+/// What [`repair_file`](crate::repair_file) found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct RepairReport {
+    /// Records in the output, of all groups together.
+    pub records: u64,
+    /// Those of them that the input did not list.
+    pub recovered_records: u64,
+    /// Bytes that could not be used: an incomplete record or block, zeros at
+    /// the end, blocks of which the group is not known, or records whose text
+    /// is not in the file.
+    pub dropped_bytes: u64,
+    /// Names of the text and byte channels whose values were never written.
+    /// They read as invalid.
+    pub lost_channels: Vec<String>,
+}
+
 /// A validated [`ReadOptions`] window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Window {

@@ -33,6 +33,9 @@ pub(crate) mod mapping;
 pub mod merge;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod output_file;
+/// Repairing files that were not finalized (native only; not available on `wasm32-unknown-unknown`).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod repair;
 pub mod signal;
 pub mod types;
 mod value;
@@ -83,8 +86,11 @@ pub use index::{ByteRangeReader, MdfIndex, MdfReader, Source};
 #[cfg(not(target_arch = "wasm32"))]
 pub use merge::merge_files;
 pub use parsing::decoder::DecodedValue;
+#[cfg(not(target_arch = "wasm32"))]
+pub use repair::repair_file;
 pub use signal::Signal;
-pub use types::{AttachmentInfo, ChannelInfo, ConversionInfo, GroupInfo, GroupRef, ReadOptions, SourceInfo, TimeRange};
+pub use types::{AttachmentInfo, ChannelInfo, ConversionInfo, GroupInfo, SourceInfo};
+pub use types::{GroupRef, ReadOptions, RepairReport, TimeRange};
 pub use writer::{ColumnData, MdfWriter};
 
 // Python bindings module

@@ -164,6 +164,7 @@ fn type_fields_match_the_contract() {
         ("SourceInfo", "src/types.rs"),
         ("ColumnOptions", "src/column.rs"),
         ("ColumnReport", "src/column.rs"),
+        ("RepairReport", "src/types.rs"),
     ];
     assert_eq!(files.len(), contract["types"].as_object().unwrap().len());
     for (name, file) in files {
