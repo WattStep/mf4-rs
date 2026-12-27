@@ -184,8 +184,7 @@ impl MdfWriter {
             return Ok(());
         }
         if let Some(chain) = &mut stream.chain {
-            let sd_id = self.next_id("sd");
-            let position = self.write_signal_block(&stream.pending[..stream.kept], &sd_id)?;
+            let position = self.write_signal_block(&stream.pending[..stream.kept])?;
             chain.positions.push(position);
             chain.offsets.push(stream.start);
         }
@@ -212,15 +211,11 @@ impl MdfWriter {
         self.claim_written(chain);
         let address = match chain.positions[..] {
             // Even a channel without values gets a block.
-            [] => {
-                let sd_id = self.next_id("sd");
-                self.write_signal_block(&[], &sd_id)?
-            }
+            [] => self.write_signal_block(&[])?,
             [only] => only,
             _ => {
                 let list = DataListBlock::new_variable(chain.positions.clone(), chain.offsets.clone());
-                let dl_id = self.next_id("dl");
-                let list = self.write_block_with_id(&list.to_bytes()?, &dl_id)?;
+                let list = self.write_block(&list.to_bytes()?)?;
                 self.write_list_head(chain, list, false)?
             }
         };
@@ -271,8 +266,7 @@ impl MdfWriter {
         let mut sd_sizes: Vec<u64> = Vec::with_capacity(fragments.len());
         for fragment in &fragments {
             let block_len = 24u64 + fragment.len() as u64;
-            let sd_id = self.next_id("sd");
-            let pos = self.write_signal_block(fragment, &sd_id)?;
+            let pos = self.write_signal_block(fragment)?;
             sd_positions.push(pos);
             sd_sizes.push(block_len);
         }
@@ -294,23 +288,30 @@ impl MdfWriter {
                 // section to the concatenated stream.
                 acc = acc.saturating_add(block_len.saturating_sub(24));
             }
-            let dl_id = self.next_id("dl");
             let dl_block = DataListBlock::new_variable(sd_positions, virtual_offsets);
             let dl_bytes = dl_block.to_bytes()?;
-            self.write_block_with_id(&dl_bytes, &dl_id)
+            self.write_block(&dl_bytes)
         }
     }
 
     /// Write `payload` as one ##SD block.
-    pub(super) fn write_signal_block(&mut self, payload: &[u8], sd_id: &str) -> Result<u64, MdfError> {
+    pub(super) fn write_signal_block(&mut self, payload: &[u8]) -> Result<u64, MdfError> {
         let header = BlockHeader {
             id: "##SD".to_string(),
             reserved0: 0,
             block_len: 24 + payload.len() as u64,
             links_nr: 0,
         };
-        let position = self.write_block_with_id(&header.to_bytes()?, sd_id)?;
-        self.write_bytes(payload)?;
+        let position = self.write_block(&header.to_bytes()?)?;
+        if let Err(e) = self.write_bytes(payload) {
+            // Whatever is written next follows the header.
+            self.tail = Some(Tail {
+                position,
+                length: header.block_len,
+                reachable: None,
+            });
+            return Err(e);
+        }
         Ok(position)
     }
 }

@@ -1,4 +1,5 @@
 // Low level file and block handling utilities for MdfWriter
+use super::data::{CG_CYCLE_COUNT, HEADER_LEN};
 use super::*;
 use crate::blocks::identification_block::IdentificationBlock;
 use std::collections::HashMap;
@@ -273,6 +274,7 @@ impl MdfWriter {
         MdfWriter {
             file: Box::new(file),
             offset: 0,
+            tail: None,
             live: true,
             published_at: 0,
             appended: 0..0,
@@ -345,11 +347,38 @@ impl MdfWriter {
     /// Writes a block to the file, aligning to 8 bytes and zero-padding as needed.
     /// Returns the starting offset of the block in the file.
     pub fn write_block(&mut self, block_bytes: &[u8]) -> Result<u64, MdfError> {
-        let padding = (self.offset.next_multiple_of(8) - self.offset) as usize;
-        self.write_bytes(&[0u8; 8][..padding])?;
-        let block_start = self.offset;
-        self.write_bytes(block_bytes)?;
-        Ok(block_start)
+        self.close_tail()?;
+        let end = self.offset;
+        let block_start = end.next_multiple_of(8);
+        let written = self
+            .write_bytes(&[0u8; 8][..(block_start - end) as usize])
+            .and_then(|()| self.write_bytes(block_bytes));
+        if self.offset != end {
+            self.tail = None;
+        }
+        written.map(|()| block_start)
+    }
+
+    /// Make the length of the last block right, before something follows it.
+    fn close_tail(&mut self) -> Result<(), MdfError> {
+        let Some(tail) = self.tail.filter(|_| self.live) else {
+            return Ok(());
+        };
+        let length = self.offset - tail.position;
+        if length == tail.length {
+            return Ok(());
+        }
+        match tail.reachable {
+            // The records are written out first, and counted last.
+            Some(group) => {
+                self.update_link(tail.position + 8, length)?;
+                let records = group.before + (length - HEADER_LEN as u64) / group.record_size;
+                self.update_link(group.cg_position + CG_CYCLE_COUNT, records)?;
+            }
+            None => self.patch_unlinked(tail.position + 8, length)?,
+        }
+        self.tail = Some(Tail { length, ..tail });
+        Ok(())
     }
 
     /// Append `bytes` to the file as they are.

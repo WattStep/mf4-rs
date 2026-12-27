@@ -39,6 +39,10 @@ struct OpenDataBlock {
     buffer: Option<Vec<u8>>,
     /// Precomputed per-channel encoders
     encoders: Vec<ChannelEncoder>,
+    /// Whether records refer to variable-length values. A reader may then only
+    /// reach a `##DT` block that takes no more records: its length cannot be
+    /// kept right without showing records whose values are not in the file yet.
+    has_text: bool,
     /// The values of each variable-length channel (channel_type == 1), `None`
     /// for the other channels. Empty for raw records.
     signals: Vec<Option<SignalStream>>,
@@ -68,11 +72,34 @@ struct BlockChain {
     reachable: usize,
 }
 
+/// The last block in the file, if the length in its header may be out of date.
+#[derive(Clone, Copy)]
+struct Tail {
+    position: u64,
+    /// The length in its header.
+    length: u64,
+    /// Set for a `##DT` block that a reader can reach.
+    reachable: Option<ReachableRecords>,
+}
+
+/// What it takes to keep a group's record count right with the length of its
+/// last `##DT` block.
+#[derive(Clone, Copy)]
+struct ReachableRecords {
+    cg_position: u64,
+    /// Records in the blocks before.
+    before: u64,
+    record_size: u64,
+}
+
 /// Writer for MDF blocks, ensuring 8-byte alignment and zero padding.
 /// Tracks block positions and supports updating links at a later stage.
 pub struct MdfWriter {
     file: Box<dyn io::Backend>,
     offset: u64,
+    /// Every other block has the right length: whoever goes through the file
+    /// from block to block, as the repair does, never meets the inside of one.
+    tail: Option<Tail>,
     /// Make records readable while writing. Off for the temporary files of cut
     /// and merge, which nobody reads before they are complete.
     live: bool,

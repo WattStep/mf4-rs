@@ -327,6 +327,44 @@ pub struct State {
     /// Check the file after every change of a link, length or count, and after
     /// every failure, once it has two groups.
     pub check: bool,
+    /// The end of what was written without an error, and the last block that
+    /// was appended.
+    pub end: usize,
+    pub last_block: usize,
+    /// Gets the same bytes, for tests that read a file by its path.
+    copy: Option<std::fs::File>,
+}
+
+/// Go through the file by the lengths in the block headers. Only the last block
+/// may be too short or cut off.
+fn walk(file: &[u8], last_block: usize) {
+    let (mut at, mut previous) = (64, 0);
+    while at + 24 <= file.len() {
+        let header = &file[at..at + 24];
+        let length = u64_at(header, 8);
+        let valid = header.starts_with(b"##") && header[2..4].iter().all(u8::is_ascii_uppercase) && length >= 24;
+        if !valid {
+            assert_eq!(previous, last_block, "no block at {at}");
+            return;
+        }
+        previous = at;
+        at = (at + length as usize).next_multiple_of(8);
+    }
+    assert_eq!(previous, last_block, "the block at {previous} hides the last one");
+}
+
+/// How a scenario makes its writer: from a path and the size of the buffer.
+pub type Open = fn(&str, usize) -> MdfWriter;
+
+pub fn on_disk(path: &str, capacity: usize) -> MdfWriter {
+    MdfWriter::new_with_capacity(path, capacity).unwrap()
+}
+
+/// A writer that also has its blocks checked after every operation.
+pub fn walked(path: &str, _: usize) -> MdfWriter {
+    let shared = Shared::default();
+    shared.0.borrow_mut().copy = Some(std::fs::File::create(path).unwrap());
+    MdfWriter::new_from_writer(shared)
 }
 
 impl Shared {
@@ -362,7 +400,9 @@ impl State {
 
 impl Write for Shared {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().run(data.len(), |file, fails| {
+        let mut state = self.0.borrow_mut();
+        let start = state.file.position() as usize;
+        let written = state.run(data.len(), |file, fails| {
             if !fails {
                 return file.write(data);
             }
@@ -371,7 +411,21 @@ impl Write for Shared {
                 file.write_all(&data[..data.len() / 2])?;
             }
             Err(std::io::Error::other("the test disk is full"))
-        })
+        });
+        if written.is_ok() {
+            if start >= state.end && data.len() >= 24 && data.starts_with(b"##") {
+                state.last_block = start;
+            }
+            state.end = state.end.max(start + data.len());
+            if let Some(copy) = &mut state.copy {
+                copy.seek(SeekFrom::Start(start as u64))?;
+                copy.write_all(data)?;
+            }
+        }
+        if state.end > 64 {
+            walk(&state.file.get_ref()[..state.end], state.last_block);
+        }
+        written
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

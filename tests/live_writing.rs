@@ -8,10 +8,41 @@ use mf4_rs::blocks::common::DataType;
 use mf4_rs::error::MdfError;
 use mf4_rs::{ColumnData, DecodedValue, Mdf, MdfIndex, MdfWriter, ReadOptions};
 
-#[test]
-fn full_blocks_are_readable_without_a_flush() {
+/// Run each scenario with a file, and with a check of all blocks after every
+/// operation.
+macro_rules! scenarios {
+    ($($name:ident)*) => {
+        mod scenarios {
+            $(#[test]
+            fn $name() {
+                super::$name(super::on_disk);
+                super::$name(super::walked);
+            })*
+        }
+    };
+}
+
+scenarios! {
+    full_blocks_are_readable_without_a_flush
+    a_flush_at_a_block_boundary_shows_the_full_block
+    a_flush_shows_every_record_and_needs_no_new_blocks_for_one_group
+    alternating_groups_are_readable_after_a_flush
+    a_group_alone_again_continues_in_one_block
+    groups_that_alternate_record_by_record_are_published_too
+    an_interval_of_zero_flushes_at_every_write_call
+    records_without_bytes_are_counted
+    groups_can_be_added_after_a_flush
+    a_dropped_writer_leaves_the_mark
+    text_is_readable_after_every_flush
+    an_interval_publishes_text_too
+    text_makes_blocks_of_4_mb
+    values_around_the_block_size_and_larger
+    raw_signal_data_is_live
+}
+
+fn full_blocks_are_readable_without_a_flush(new: Open) {
     let path = tmp("full_blocks.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     let g = start(&mut w, 1, 1016).remove(0);
     w.flush(false).unwrap();
     let per_block = (BLOCK - 24) / 1024;
@@ -27,10 +58,9 @@ fn full_blocks_are_readable_without_a_flush() {
     assert_eq!(finished(&path), [count_up(4 * per_block)]);
 }
 
-#[test]
-fn a_flush_at_a_block_boundary_shows_the_full_block() {
+fn a_flush_at_a_block_boundary_shows_the_full_block(new: Open) {
     let path = tmp("boundary.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     let g = start(&mut w, 1, 0).remove(0);
     let per_block = (BLOCK - 24) / 8;
     let values = count_up(2 * per_block + 1);
@@ -49,10 +79,9 @@ fn a_flush_at_a_block_boundary_shows_the_full_block() {
     assert_eq!(finished(&path), [values]);
 }
 
-#[test]
-fn a_flush_shows_every_record_and_needs_no_new_blocks_for_one_group() {
+fn a_flush_shows_every_record_and_needs_no_new_blocks_for_one_group(new: Open) {
     let path = tmp("flush.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     // Nothing to write yet.
     w.flush(false).unwrap();
     let g = start(&mut w, 1, 0).remove(0);
@@ -70,12 +99,11 @@ fn a_flush_shows_every_record_and_needs_no_new_blocks_for_one_group() {
     assert_eq!(finished(&path), [count_up(50)]);
 }
 
-#[test]
-fn alternating_groups_are_readable_after_a_flush() {
+fn alternating_groups_are_readable_after_a_flush(new: Open) {
     let path = tmp("alternating.mf4");
     // Patches of bytes in the buffer, in the file, and always in the file.
     for capacity in [1 << 20, 100, 0] {
-        let mut w = MdfWriter::new_with_capacity(&path, capacity).unwrap();
+        let mut w = new(&path, capacity);
         let ids = start(&mut w, 3, 0);
         let mut counts = [0; 3];
         for step in 0..120 {
@@ -107,10 +135,9 @@ fn alternating_groups_are_readable_after_a_flush() {
 }
 
 /// Once a group is on its own again, flushing appends nothing but records.
-#[test]
-fn a_group_alone_again_continues_in_one_block() {
+fn a_group_alone_again_continues_in_one_block(new: Open) {
     let path = tmp("alone_again.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     let ids = start(&mut w, 2, 0);
     write(&mut w, &ids[0], 0..1, 0);
     write(&mut w, &ids[1], 0..1, 0);
@@ -128,10 +155,9 @@ fn a_group_alone_again_continues_in_one_block() {
 }
 
 /// Tiny blocks never fill up: 4 MB of them are published together.
-#[test]
-fn groups_that_alternate_record_by_record_are_published_too() {
+fn groups_that_alternate_record_by_record_are_published_too(new: Open) {
     let path = tmp("alternating_records.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     let ids = start(&mut w, 2, 1000);
     let rows = 2 * BLOCK / 1008;
     for i in 0..rows {
@@ -153,10 +179,9 @@ fn groups_that_alternate_record_by_record_are_published_too() {
     assert_eq!(finished(&path), [count_up(rows), count_up(rows)]);
 }
 
-#[test]
-fn an_interval_of_zero_flushes_at_every_write_call() {
+fn an_interval_of_zero_flushes_at_every_write_call(new: Open) {
     let path = tmp("interval.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     w.set_flush_interval(Some(0.0), false).unwrap();
     w.init_mdf_file().unwrap();
     let floats = w.add_channel_group(None).unwrap();
@@ -213,10 +238,9 @@ fn an_interval_that_is_no_time_is_refused() {
     }
 }
 
-#[test]
-fn records_without_bytes_are_counted() {
+fn records_without_bytes_are_counted(new: Open) {
     let path = tmp("no_bytes.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     w.init_mdf_file().unwrap();
     let g = w.add_channel_group(None).unwrap();
     w.add_channel_with(&g, None, |c| {
@@ -240,10 +264,9 @@ fn records_without_bytes_are_counted() {
 }
 
 /// What the file refers to stays right while more groups are added.
-#[test]
-fn groups_can_be_added_after_a_flush() {
+fn groups_can_be_added_after_a_flush(new: Open) {
     let path = tmp("added_later.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     let g = start(&mut w, 1, 0).remove(0);
     write(&mut w, &g, 0..3, 0);
     w.flush(false).unwrap();
@@ -260,10 +283,9 @@ fn groups_can_be_added_after_a_flush() {
     assert_eq!(finished(&path), [count_up(5), count_up(2)]);
 }
 
-#[test]
-fn a_dropped_writer_leaves_the_mark() {
+fn a_dropped_writer_leaves_the_mark(new: Open) {
     let path = tmp("dropped.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     let g = start(&mut w, 1, 0).remove(0);
     write(&mut w, &g, 0..3, 0);
     w.flush(false).unwrap();
@@ -271,7 +293,7 @@ fn a_dropped_writer_leaves_the_mark() {
     drop(w);
     assert_eq!(live(&path), [count_up(3)]);
 
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     let g = start(&mut w, 1, 0).remove(0);
     write(&mut w, &g, 0..3, 0);
     w.finish_data_block(&g).unwrap();
@@ -391,11 +413,10 @@ fn records_before_an_error_stay_readable() {
     }
 }
 
-#[test]
-fn text_is_readable_after_every_flush() {
+fn text_is_readable_after_every_flush(new: Open) {
     let path = tmp("text_flush.mf4");
     for capacity in [1 << 20, 100, 0] {
-        let mut w = MdfWriter::new_with_capacity(&path, capacity).unwrap();
+        let mut w = new(&path, capacity);
         w.init_mdf_file().unwrap();
         let ids = [0; 3].map(|_| text_group(&mut w));
         ids.iter().for_each(|g| w.start_data_block(g).unwrap());
@@ -429,10 +450,9 @@ fn text_is_readable_after_every_flush() {
     }
 }
 
-#[test]
-fn an_interval_publishes_text_too() {
+fn an_interval_publishes_text_too(new: Open) {
     let path = tmp("text_interval.mf4");
-    let mut w = MdfWriter::new(&path).unwrap();
+    let mut w = new(&path, 1 << 20);
     w.init_mdf_file().unwrap();
     let g = text_group(&mut w);
     w.start_data_block(&g).unwrap();
@@ -447,12 +467,11 @@ fn an_interval_publishes_text_too() {
 }
 
 /// Much text fills blocks long before the records do.
-#[test]
-fn text_makes_blocks_of_4_mb() {
+fn text_makes_blocks_of_4_mb(new: Open) {
     let path = tmp("text_heavy.mf4");
     // One record at a time, and all in one batch.
     for batch in [false, true] {
-        let mut w = MdfWriter::new(&path).unwrap();
+        let mut w = new(&path, 1 << 20);
         w.init_mdf_file().unwrap();
         let g = text_group(&mut w);
         w.start_data_block(&g).unwrap();
@@ -483,7 +502,7 @@ fn text_makes_blocks_of_4_mb() {
         let file = live_file(&path);
         let (seen, data, sizes) = blocks(&file);
         assert!(seen < rows && seen + BLOCK / 1108 >= rows, "{seen} of {rows}");
-        assert_eq!(data, 4);
+        assert_eq!(data, 3);
         assert_eq!([sizes[0].len(), sizes[1].len()], [3, 3]);
         check(&file, seen);
         w.finalize().unwrap();
@@ -496,8 +515,7 @@ fn text_makes_blocks_of_4_mb() {
     }
 }
 
-#[test]
-fn values_around_the_block_size_and_larger() {
+fn values_around_the_block_size_and_larger(new: Open) {
     let path = tmp("large_values.mf4");
     let limit = BLOCK - 24 - 4;
     let sizes = [
@@ -517,7 +535,7 @@ fn values_around_the_block_size_and_larger() {
     ];
     let value = |i: usize| DecodedValue::ByteArray(vec![i as u8; sizes[i]]);
     for flush in [false, true] {
-        let mut w = MdfWriter::new(&path).unwrap();
+        let mut w = new(&path, 1 << 20);
         w.init_mdf_file().unwrap();
         let g = w.add_channel_group(None).unwrap();
         w.add_channel(&g, "b", DataType::ByteArray).unwrap();
@@ -554,11 +572,10 @@ fn values_around_the_block_size_and_larger() {
 }
 
 /// Values and records that the caller lays out.
-#[test]
-fn raw_signal_data_is_live() {
+fn raw_signal_data_is_live(new: Open) {
     let path = tmp("raw_signal.mf4");
     for finish_records_first in [false, true] {
-        let mut w = MdfWriter::new(&path).unwrap();
+        let mut w = new(&path, 1 << 20);
         w.init_mdf_file().unwrap();
         let g = w.add_channel_group(None).unwrap();
         w.add_float_channel(&g, "v").unwrap();
@@ -648,6 +665,214 @@ fn text_before_an_error_stays_readable() {
                     assert!(*text == Some(large(i)), "operation {n}: text of record {i}");
                     assert!(*bytes == Some(DecodedValue::ByteArray(vec![i as u8; i])));
                 }
+            }
+        }
+    }
+}
+
+/// A group of the random recording and what was written to it.
+struct Recorded {
+    id: String,
+    kind: usize,
+    signal: Option<String>,
+    offset: u64,
+    rows: usize,
+    open: bool,
+}
+
+const KINDS: usize = 4;
+
+/// Record `i` of a group: `v`, and `s` for a group with text.
+fn random_text(i: usize) -> String {
+    format!("{i}").repeat(i * 7 % 40)
+}
+
+fn add_recorded(w: &mut MdfWriter, kind: usize) -> Recorded {
+    let id = w.add_channel_group(None).unwrap();
+    let v = w.add_float_channel(&id, "v").unwrap();
+    let mut signal = None;
+    match kind {
+        // 13 bytes, so blocks end between two multiples of 8.
+        0 => drop(w.add_channel_with(&id, Some(&v), |c| {
+            c.name = Some("p".into());
+            c.data_type = DataType::ByteArray;
+            c.bit_count = 40;
+        })),
+        1 => {}
+        _ => signal = Some(w.add_string_channel(&id, "s").unwrap()),
+    }
+    if kind == 3 {
+        w.start_data_block_for_cg_raw(&id, 0, 16, 0).unwrap();
+        w.start_signal_data_block(signal.as_ref().unwrap()).unwrap();
+    } else {
+        w.start_data_block(&id).unwrap();
+    }
+    Recorded {
+        id,
+        kind,
+        signal,
+        offset: 0,
+        rows: 0,
+        open: true,
+    }
+}
+
+fn record_rows(w: &mut MdfWriter, g: &mut Recorded, count: usize) {
+    let rows = g.rows..g.rows + count;
+    match g.kind {
+        1 if count > 3 => {
+            let values: Vec<f64> = rows.map(|i| i as f64).collect();
+            w.write_columns(&g.id, &[ColumnData::F64(&values)]).unwrap();
+        }
+        3 => {
+            for i in rows {
+                let text = random_text(i);
+                w.write_signal_data(g.signal.as_ref().unwrap(), text.as_bytes())
+                    .unwrap();
+                let record = [(i as f64).to_le_bytes(), g.offset.to_le_bytes()].concat();
+                w.write_raw_record(&g.id, &record).unwrap();
+                g.offset += 4 + text.len() as u64;
+            }
+        }
+        kind => {
+            let record = |i: usize| {
+                let mut record = vec![float(i as f64)];
+                match kind {
+                    0 => record.push(DecodedValue::ByteArray(vec![b'#'; 5])),
+                    2 => record.push(DecodedValue::String(random_text(i))),
+                    _ => {}
+                }
+                record
+            };
+            let records: Vec<_> = rows.map(record).collect();
+            if count.is_multiple_of(2) {
+                w.write_records(&g.id, records.iter().map(|r| &r[..])).unwrap();
+            } else {
+                records.iter().for_each(|r| w.write_record(&g.id, r).unwrap());
+            }
+        }
+    }
+    g.rows += count;
+}
+
+fn check_recorded(file: Vec<u8>, groups: &[Recorded]) {
+    let mdf = Mdf::from_bytes(file.clone()).unwrap();
+    let index = MdfIndex::from_bytes(file.clone()).unwrap();
+    let mut index = index.open(Bytes(file));
+    for (position, g) in groups.iter().enumerate() {
+        let options = ReadOptions::new().group(position);
+        assert_eq!(mdf.values("v", &options).unwrap(), count_up(g.rows));
+        assert_eq!(index.values("v", &options).unwrap(), count_up(g.rows));
+        assert_eq!(mdf.groups().unwrap()[position].record_count, g.rows as u64);
+        if g.signal.is_some() {
+            let expected: Vec<_> = (0..g.rows)
+                .map(|i| Some(DecodedValue::String(random_text(i))))
+                .collect();
+            assert!(mdf.read("s", &options).unwrap().values == expected);
+            assert!(index.read("s", &options).unwrap().values == expected);
+        }
+    }
+}
+
+/// Calls in random order. `Shared` checks after every operation that the blocks
+/// can be followed by their lengths, and that all links and counts hold.
+#[test]
+fn blocks_can_be_followed_at_any_time() {
+    for seed in 0..40u64 {
+        let mut state = seed * 7919 + 1;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let shared = Shared::default();
+        let mut w = MdfWriter::new_from_writer(shared.clone());
+        w.set_compression(seed % 4 == 3).unwrap();
+        w.init_mdf_file().unwrap();
+        let mut groups: Vec<Recorded> = Vec::new();
+        for phase in 0..3 {
+            for step in 0..60 {
+                if step < 2 || random(25) == 0 {
+                    // A group is not whole while it is added.
+                    shared.0.borrow_mut().check = false;
+                    groups.push(add_recorded(&mut w, random(KINDS)));
+                    shared.0.borrow_mut().check = true;
+                }
+                let open: Vec<usize> = (0..groups.len()).filter(|&g| groups[g].open).collect();
+                let Some(&g) = open.get(random(open.len().max(1))) else {
+                    continue;
+                };
+                match random(20) {
+                    0..=12 => record_rows(&mut w, &mut groups[g], 1 + random(6)),
+                    13..=16 => {
+                        w.flush(false).unwrap();
+                        check_recorded(as_finished(shared.bytes()), &groups);
+                    }
+                    17 => w.set_channel_group_comment(&groups[g].id, "in the middle").unwrap(),
+                    18 => w.set_flush_interval((random(3) == 0).then_some(0.0), false).unwrap(),
+                    _ => {
+                        let group = &mut groups[g];
+                        let signal = group.signal.clone().filter(|_| group.kind == 3);
+                        let first = random(2) == 0;
+                        if let Some(s) = signal.as_ref().filter(|_| first) {
+                            w.finish_signal_data_block(s).unwrap();
+                        }
+                        w.finish_data_block(&group.id).unwrap();
+                        if let Some(s) = signal.as_ref().filter(|_| !first) {
+                            w.finish_signal_data_block(s).unwrap();
+                        }
+                        group.open = false;
+                    }
+                }
+            }
+            if phase < 2 {
+                for g in groups.iter_mut().filter(|g| g.open) {
+                    w.finish_data_block(&g.id).unwrap();
+                    if let Some(s) = g.signal.as_ref().filter(|_| g.kind == 3) {
+                        w.finish_signal_data_block(s).unwrap();
+                    }
+                    g.open = false;
+                }
+                w.add_attachment("a.txt", b"##DT in an attachment", None, None, false)
+                    .unwrap();
+            }
+        }
+        w.finalize().unwrap();
+        assert!(!is_marked(&shared.bytes()));
+        check_recorded(shared.bytes(), &groups);
+    }
+}
+
+/// `flush` must not claim that the records of a group are readable that could
+/// not be finished.
+#[test]
+fn a_flush_finishes_a_group_that_failed_before() {
+    for compress in [false, true] {
+        for text in [false, true] {
+            // Which operation of `finish_data_block` fails.
+            for n in 0.. {
+                let shared = Shared::default();
+                let mut w = MdfWriter::new_from_writer(shared.clone());
+                w.set_compression(compress).unwrap();
+                w.init_mdf_file().unwrap();
+                let mut g = add_recorded(&mut w, if text { 2 } else { 1 });
+                record_rows(&mut w, &mut g, 100);
+                {
+                    let mut state = shared.0.borrow_mut();
+                    state.failing = state.done + n..usize::MAX;
+                }
+                let failed = w.finish_data_block(&g.id).is_err();
+                if !failed {
+                    assert!(n > 2);
+                    break;
+                }
+                w.flush(true).unwrap_err();
+                shared.0.borrow_mut().failing = 0..0;
+                w.flush(true).unwrap();
+                check_recorded(as_finished(shared.bytes()), std::slice::from_ref(&g));
+                w.finalize().unwrap();
+                check_recorded(shared.bytes(), &[g]);
             }
         }
     }

@@ -4,7 +4,7 @@
 // refer to bytes that are not there yet: publishing first writes out the
 // records and the lists of their blocks, and only then changes the lengths,
 // links and counts through which a reader gets to them.
-use super::data::CG_CYCLE_COUNT;
+use super::data::{CG_CYCLE_COUNT, NO_BLOCK};
 use super::*;
 use crate::blocks::data_list_block::DataListBlock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,12 +38,14 @@ impl MdfWriter {
     /// compression. What is in memory becomes a block of its own, so flushing
     /// often makes the file larger.
     pub fn flush(&mut self, sync: bool) -> Result<(), MdfError> {
+        // Groups that could not be finished have records, too.
+        let finished = self.finish_unfinished();
         let mut written = Ok(());
         if self.compressor.is_some() {
             written = self.submit_pending(None, true).and_then(|()| self.write_compressed());
         }
         // After an error, at least what is written.
-        written.and(self.publish(None, sync))?;
+        written.and(self.publish(None, sync)).and(finished)?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(timer) = &mut self.flush_timer {
             timer.last = Instant::now();
@@ -81,6 +83,19 @@ impl MdfWriter {
             (None, _) => Ok(()),
             _ => Err(MdfError::Unsupported("a flush interval needs a clock".into())),
         }
+    }
+
+    /// Try to finish the groups again whose `finish_data_block` failed.
+    fn finish_unfinished(&mut self) -> Result<(), MdfError> {
+        let mut groups: Vec<(u64, String)> = (self.unfinished_dts.iter())
+            .map(|(id, dt)| (dt.order(), id.clone()))
+            .collect();
+        groups.sort();
+        let mut result = Ok(());
+        for (_, id) in groups {
+            result = result.and(self.finish_data_block(&id));
+        }
+        result
     }
 
     /// Called at the end of every write.
@@ -185,7 +200,11 @@ impl MdfWriter {
     /// Write the kept values of `stream` and the list of their block.
     fn write_stream(&mut self, stream: &mut SignalStream) -> Result<(), MdfError> {
         self.write_signal_entries(stream)?;
-        stream.chain().map_or(Ok(()), |chain| self.list_blocks(chain))
+        let Some(chain) = stream.chain() else {
+            return Ok(());
+        };
+        self.claim_written(chain);
+        self.list_blocks(chain, chain.positions.len())
     }
 
     /// [`write_stream`](Self::write_stream) for the channels of `dt`.
@@ -196,39 +215,44 @@ impl MdfWriter {
     fn write_groups(&mut self, blocks: &mut [&mut OpenDataBlock]) -> Result<(), MdfError> {
         let mut result = Ok(());
         for dt in blocks {
-            let written = self.write_text(dt).and_then(|()| self.list_blocks(&mut dt.data));
+            self.claim_written(&mut dt.data);
+            let mut count = dt.data.positions.len();
+            if dt.has_text && dt.buffer.is_none() && dt.record_count == 0 {
+                // Not the block that the next records go to.
+                count -= 1;
+            }
+            let written = (self.write_text(dt)).and_then(|()| self.list_blocks(&mut dt.data, count));
             result = result.and(written);
         }
         result
     }
 
-    /// Write the list of the blocks of `chain` that no list names yet. A first
-    /// block that is still alone needs none.
-    fn list_blocks(&mut self, chain: &mut BlockChain) -> Result<(), MdfError> {
-        self.claim_written(chain);
-        if chain.is_listed() {
+    /// Write the list of those of the first `count` blocks of `chain` that no
+    /// list names yet. A first block that is still alone needs none.
+    pub(super) fn list_blocks(&mut self, chain: &mut BlockChain, count: usize) -> Result<(), MdfError> {
+        if chain.listed >= count {
             return Ok(());
         }
-        if let [only] = chain.positions[..] {
+        if let [only] = chain.positions[..count] {
             chain.unlinked = Some((chain.link, only));
         } else {
-            let list = self.write_list(chain, None)?;
+            let list = self.write_list(chain, count, None)?;
             self.append_to_chain(chain, list)?;
         }
-        chain.listed = chain.positions.len();
+        chain.listed = count;
         Ok(())
     }
 
-    /// Write a `##DL` block with the blocks of `chain` that no list names yet.
-    /// With `next`, it also names a block that starts directly after it, with
-    /// the data from that offset on.
-    pub(super) fn write_list(&mut self, chain: &BlockChain, next: Option<u64>) -> Result<u64, MdfError> {
+    /// Write a `##DL` block with those of the first `count` blocks of `chain`
+    /// that no list names yet. With `next`, it also names a block that starts
+    /// directly after it, with the data from that offset on.
+    pub(super) fn write_list(&mut self, chain: &BlockChain, count: usize, next: Option<u64>) -> Result<u64, MdfError> {
         let first = match chain.last_list {
             Some(_) => chain.listed,
             None => 0,
         };
-        let mut positions = chain.positions[first..].to_vec();
-        let mut offsets = chain.offsets[first..chain.positions.len()].to_vec();
+        let mut positions = chain.positions[first..count].to_vec();
+        let mut offsets = chain.offsets[first..count].to_vec();
         if let Some(offset) = next {
             positions.push(0);
             offsets.push(offset);
@@ -281,12 +305,30 @@ impl MdfWriter {
     /// Make the lengths in the headers of the first `count` blocks right. All
     /// but two got theirs when they were closed.
     pub(super) fn patch_lengths(&mut self, dt: &OpenDataBlock, count: usize) -> Result<(), MdfError> {
-        let first = dt.data.reachable - 1;
+        let first = dt.data.reachable.saturating_sub(1);
         self.update_link(dt.data.positions[first] + 8, dt.length_of(first))?;
         if count - 1 > first {
             self.update_link(dt.data.positions[count - 1] + 8, dt.length_of(count - 1))?;
         }
         Ok(())
+    }
+
+    /// Note that a reader reaches the last block in the file, if that is the
+    /// last one of `dt`.
+    pub(super) fn reach_tail(&mut self, dt: &OpenDataBlock) {
+        let index = dt.data.positions.len().wrapping_sub(1);
+        if let Some(tail) = &mut self.tail
+            && dt.data.positions.get(index) == Some(&tail.position)
+            && dt.data.reachable > index
+            && dt.record_size > 0
+        {
+            tail.length = dt.length_of(index);
+            tail.reachable = Some(ReachableRecords {
+                cg_position: dt.cg_position,
+                before: dt.data.offsets[index] / dt.record_size as u64,
+                record_size: dt.record_size as u64,
+            });
+        }
     }
 
     /// Lead readers to the listed blocks of `dt`, whose bytes are all in the
@@ -312,6 +354,10 @@ impl MdfWriter {
         self.link_chain(&mut dt.data)?;
         self.update_link(dt.cg_position + CG_CYCLE_COUNT, records)?;
         dt.published_records = records;
+        self.reach_tail(dt);
+        if dt.has_text && listed == dt.data.positions.len() {
+            dt.start_pos = NO_BLOCK;
+        }
         Ok(true)
     }
 }

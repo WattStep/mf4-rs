@@ -349,7 +349,7 @@ and `finalize()` closes it. TypeScript runs in wasm without a filesystem:
 | | `add_attachment(file_name, data, mime_type?, comment?, compress?)` → index | Embed a file (with its MD5 checksum; zlib-compressed when `compress`, default `false`). Any time after `init_mdf_file` while no data block is open. Returns its index in `attachments`. Rust takes every argument explicitly (`mime_type` / `comment` as `Option<&str>`, `compress` as `bool`); TypeScript takes `{ mimeType, comment, compress }` as a third argument. |
 | | `set_compression(enabled)` | Compress the records and the text (`##DZ` blocks) while writing. Off by default. Call it before the first `start_data_block`. |
 | | `set_flush_interval(seconds, sync?)` | Not in TypeScript. Also `flush` whenever a write finds that this much time has passed; `None` (the default) turns it off. |
-| 4 | `start_data_block(group)` | After all channels and conversions of the group. Several groups may be open and written in turn; write batches then, because each switch starts a new block in the file. A group that already has records cannot be started again. |
+| 4 | `start_data_block(group)` | After all channels and conversions of the group. Several groups may be open and written in turn; write batches then, or use `set_compression`: each switch starts a new block in the file, and listing these blocks while writing makes the file larger still (by a quarter for two groups of 24-byte records that alternate record by record). A group that already has records cannot be started again. |
 | | `write_record(group, values)` | One value per channel, in the order the channels were added. |
 | | `write_columns(group, columns)` | Many records at once: one typed array per channel. The fast path. |
 | | `flush(sync?)` | Not in TypeScript. Write out everything and make every record so far readable; with `sync` (default `false`) also force it onto the physical disk. |
@@ -409,10 +409,10 @@ finished one.
 - With text channels or compression, each flush starts new blocks in the file.
   Flushing often makes such files larger and compression less effective.
 - Text and byte values are written as they arrive, so memory use does not grow
-  with the length of the recording. With compression, full blocks are
-  compressed on other threads (not in TypeScript); a writer that is faster
-  than the compression waits for it. An error of writing a record may then
-  only be returned by a later call.
+  with the length of the recording, apart from 16 bytes for every data block
+  in the file. With compression, full blocks are compressed on other threads
+  (not in TypeScript); a writer that is faster than the compression waits for
+  it. An error of writing a record may then only be returned by a later call.
 - The TypeScript writer builds the file in memory, so nothing can read it
   before `finalize()`.
 

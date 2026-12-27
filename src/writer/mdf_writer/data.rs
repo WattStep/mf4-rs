@@ -241,17 +241,18 @@ fn encode_text(text: &str, data_type: &DataType) -> Result<Vec<u8>, MdfError> {
 pub(super) const MAX_DT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Bytes of a block header, which is all of a `##DT` block but its records.
-const HEADER_LEN: usize = 24;
+pub(super) const HEADER_LEN: usize = 24;
 
 /// Offset of `dg_data` in a `##DG` block.
 pub(super) const DG_DATA_LINK: u64 = 40;
 /// Offset of `cg_cycle_count` in a `##CG` block.
 pub(super) const CG_CYCLE_COUNT: u64 = 80;
 
-/// `start_pos` of a group whose records are collected for compression. No block
-/// starts there, so its end is never the end of the file: the test that every
-/// record goes through without compression sorts these groups out, too.
-const NO_BLOCK: u64 = u64::MAX / 2;
+/// `start_pos` of a group whose records are collected for compression, or whose
+/// `##DT` block takes no more records. No block starts there, so its end is
+/// never the end of the file: the test that every record goes through anyway
+/// sorts these groups out, too.
+pub(super) const NO_BLOCK: u64 = u64::MAX / 2;
 
 impl OpenDataBlock {
     /// Where the group comes among the open ones: in the order they were
@@ -536,11 +537,17 @@ impl MdfWriter {
         let data_bytes = u32::try_from(record_bytes).map_err(|_| {
             MdfError::InvalidArgument(format!("a record of {record_bytes} bytes is too large for the format"))
         })?;
-        let block = self.open_block(dg_id, cg_id, record_id_len, data_bytes, invalidation_bytes as u32)?;
+        let block = self.open_block(
+            dg_id,
+            cg_id,
+            record_id_len,
+            data_bytes,
+            invalidation_bytes as u32,
+            channels,
+        )?;
         self.open_dts.insert(
             cg_id.to_string(),
             OpenDataBlock {
-                channels: channels.to_vec(),
                 record_buf: vec![0u8; block.record_size],
                 encoders,
                 signals,
@@ -550,9 +557,10 @@ impl MdfWriter {
         Ok(())
     }
 
-    /// Write the header of a group's first `##DT` block and link it (not when
-    /// compressing), and set the group's record layout. The returned block has
-    /// no channels yet.
+    /// Write the header of a group's first `##DT` block (not when compressing),
+    /// and set the group's record layout. The block is linked at once unless
+    /// its records refer to variable-length values. The returned block has no
+    /// encoders yet.
     fn open_block(
         &mut self,
         dg_id: &str,
@@ -560,6 +568,7 @@ impl MdfWriter {
         record_id_len: u8,
         data_bytes: u32,
         invalidation_bytes: u32,
+        channels: &[ChannelBlock],
     ) -> Result<OpenDataBlock, MdfError> {
         let known = |id: &str| {
             (self.get_block_position(id)).ok_or_else(|| MdfError::InvalidArgument(format!("Block '{id}' not found")))
@@ -568,20 +577,20 @@ impl MdfWriter {
         let link = dg_position + DG_DATA_LINK;
         let record_size = record_id_len as usize + data_bytes as usize + invalidation_bytes as usize;
         self.data_started = true;
+        let has_text = channels.iter().any(|channel| channel.channel_type == 1);
         // Records without bytes are only counted: there is nothing to compress.
         let compress = self.compressor.is_some() && record_size > 0;
         let (position, data) = if compress {
             (NO_BLOCK, BlockChain::new(link, Some(record_zip_type(record_size))))
         } else {
-            let (_, position) = self.write_dt_header()?;
-            self.update_link(link, position)?;
-            let data = BlockChain {
-                positions: vec![position],
-                offsets: vec![0],
-                listed: 1,
-                reachable: 1,
-                ..BlockChain::new(link, None)
-            };
+            let position = self.write_dt_header()?;
+            let mut data = BlockChain::new(link, None);
+            data.positions.push(position);
+            data.offsets.push(0);
+            if !has_text {
+                self.update_link(link, position)?;
+                (data.listed, data.reachable) = (1, 1);
+            }
             (position, data)
         };
         self.update_block_u8(dg_id, 56, record_id_len)?;
@@ -589,20 +598,23 @@ impl MdfWriter {
         self.update_block_u32(cg_id, 96, data_bytes)?;
         self.update_block_u32(cg_id, 100, invalidation_bytes)?;
         self.started_groups.insert(cg_id.to_string(), data_bytes);
-        Ok(OpenDataBlock {
+        let block = OpenDataBlock {
             cg_position,
             start_pos: position,
             record_size,
             record_count: 0,
             total_record_count: 0,
-            channels: Vec::new(),
+            channels: channels.to_vec(),
+            has_text,
             data,
             published_records: 0,
             record_buf: Vec::new(),
             buffer: compress.then(Vec::new),
             encoders: Vec::new(),
             signals: Vec::new(),
-        })
+        };
+        self.reach_tail(&block);
+        Ok(block)
     }
 
     /// Refuse to start a group's data block a second time: only one can be
@@ -618,17 +630,21 @@ impl MdfWriter {
         Err(MdfError::InvalidArgument(format!("{problem} '{cg_id}'")))
     }
 
-    /// Write the header of an empty `##DT` block; returns its id and position.
-    fn write_dt_header(&mut self) -> Result<(String, u64), MdfError> {
+    /// Write the header of an empty `##DT` block; returns its position.
+    fn write_dt_header(&mut self) -> Result<u64, MdfError> {
         let header = BlockHeader {
             id: "##DT".to_string(),
             reserved0: 0,
             block_len: HEADER_LEN as u64,
             links_nr: 0,
         };
-        let id = self.next_id("dt");
-        let position = self.write_block_with_id(&header.to_bytes()?, &id)?;
-        Ok((id, position))
+        let position = self.write_block(&header.to_bytes()?)?;
+        self.tail = Some(Tail {
+            position,
+            length: HEADER_LEN as u64,
+            reachable: None,
+        });
+        Ok(position)
     }
 
     /// Convenience wrapper to start a data block for a channel group without specifying its data group explicitly.
@@ -679,8 +695,7 @@ impl MdfWriter {
 
         // Raw records are written as they come: no encoders. `data_bytes` may
         // stem from a corrupt source file, so do not allocate that much.
-        let block = self.open_block(&dg_id, cg_id, record_id_len, data_bytes, invalidation_bytes)?;
-        let block = OpenDataBlock { channels, ..block };
+        let block = self.open_block(&dg_id, cg_id, record_id_len, data_bytes, invalidation_bytes, &channels)?;
         self.open_dts.insert(cg_id.to_string(), block);
         Ok(())
     }
@@ -981,23 +996,25 @@ impl MdfWriter {
         let listed = dt.data.listed;
         if dt.record_count == 0 && (index >= listed || dt.data.last_list.is_none()) {
             // Replace the empty block: its header stays unused in the file.
-            let (_, position) = self.write_dt_header()?;
+            let position = self.write_dt_header()?;
             if index < listed {
                 self.update_link(dt.data.link, position)?;
             }
             dt.start_pos = position;
             dt.data.positions[index] = position;
+            self.reach_tail(dt);
             return Ok(());
         }
-        if index >= dt.data.reachable {
-            // The length of a reachable block waits for the bytes it covers.
+        if !self.live && index >= dt.data.reachable {
+            // Otherwise `close_tail` does it.
             self.patch_unlinked(dt.start_pos + 8, dt.block_len())?;
         }
         let grown = self.offset - self.published_at >= MAX_DT_BLOCK_SIZE as u64;
         let publish = self.live && (dt.room() == 0 || grown || text_is_due(self.pending_text, text));
         let end = dt.start_pos + dt.block_len();
         let after_publishing = end < self.offset && self.appended == (end..self.offset);
-        let started = self.start_next_block(dt, publish, publish || after_publishing);
+        let list = !dt.has_text && (publish || after_publishing);
+        let started = self.start_next_block(dt, publish, list);
         if publish {
             return started.and(self.publish(Some(dt), false));
         }
@@ -1011,14 +1028,19 @@ impl MdfWriter {
         if others {
             self.write_pending()?;
             self.write_text(dt)?;
+            if !list {
+                // Now, or the list would follow the header of the next block.
+                let count = dt.data.positions.len();
+                self.list_blocks(&mut dt.data, count)?;
+            }
         }
         let data_end = dt.data_len();
         let list = if list {
-            Some(self.write_list(&dt.data, Some(data_end))?)
+            Some(self.write_list(&dt.data, dt.data.positions.len(), Some(data_end))?)
         } else {
             None
         };
-        let (_, position) = self.write_dt_header()?;
+        let position = self.write_dt_header()?;
         if let Some(list) = list {
             self.append_to_chain(&mut dt.data, list)?;
             dt.data.listed = dt.data.positions.len() + 1;
@@ -1135,7 +1157,7 @@ impl MdfWriter {
             self.claim_written(&mut dt.data);
             if dt.data.positions.is_empty() {
                 // A group without records gets an empty ##DT block, as ever.
-                let (_, position) = self.write_dt_header()?;
+                let position = self.write_dt_header()?;
                 dt.data.positions.push(position);
                 dt.data.offsets.push(0);
             }
@@ -1164,8 +1186,7 @@ impl MdfWriter {
             } else {
                 DataListBlock::new_variable(positions, offsets)
             };
-            let dl_id = self.next_id("dl");
-            let list = self.write_block_with_id(&list.to_bytes()?, &dl_id)?;
+            let list = self.write_block(&list.to_bytes()?)?;
             self.write_list_head(&dt.data, list, equal)?
         };
         let mut signal_links = Vec::new();
@@ -1183,10 +1204,14 @@ impl MdfWriter {
         if !compressed {
             self.patch_lengths(dt, count)?;
         }
-        if count > 1 || compressed {
+        // The first block of records with text is not linked before.
+        if count > 1 || compressed || dt.has_text {
             self.update_link(dt.data.link, data)?;
         }
-        self.update_link(dt.cg_position + CG_CYCLE_COUNT, dt.records())
+        self.update_link(dt.cg_position + CG_CYCLE_COUNT, dt.records())?;
+        dt.data.reachable = count;
+        self.reach_tail(dt);
+        Ok(())
     }
 }
 
