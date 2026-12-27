@@ -1,4 +1,5 @@
 // Handling of DT blocks and record writing
+use super::compress::{record_zip_type, reserve};
 use super::*;
 use crate::blocks::common::{BlockHeader, DataType};
 use crate::blocks::data_list_block::DataListBlock;
@@ -237,7 +238,7 @@ fn encode_text(text: &str, data_type: &DataType) -> Result<Vec<u8>, MdfError> {
     }
 }
 
-const MAX_DT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+pub(super) const MAX_DT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Bytes of a block header, which is all of a `##DT` block but its records.
 const HEADER_LEN: usize = 24;
@@ -247,10 +248,25 @@ pub(super) const DG_DATA_LINK: u64 = 40;
 /// Offset of `cg_cycle_count` in a `##CG` block.
 pub(super) const CG_CYCLE_COUNT: u64 = 80;
 
+/// `start_pos` of a group whose records are collected for compression. No block
+/// starts there, so its end is never the end of the file: the test that every
+/// record goes through without compression sorts these groups out, too.
+const NO_BLOCK: u64 = u64::MAX / 2;
+
 impl OpenDataBlock {
-    /// Records the current `##DT` block can still take. A block takes at least
-    /// one, so a record larger than [`MAX_DT_BLOCK_SIZE`] gets its own.
-    fn room(&self) -> usize {
+    /// Where the group comes among the open ones: in the order they were
+    /// started, or when compressing, where a group may have no block yet, in
+    /// the order they were added.
+    pub(super) fn order(&self) -> u64 {
+        match (&self.buffer, self.data.positions.first()) {
+            (None, Some(&position)) => position,
+            _ => self.cg_position,
+        }
+    }
+
+    /// Records the current `##DT` block, or the buffer, can still take. It takes
+    /// at least one, so a record larger than [`MAX_DT_BLOCK_SIZE`] gets its own.
+    pub(super) fn room(&self) -> usize {
         if self.record_size == 0 {
             return usize::MAX;
         }
@@ -259,12 +275,22 @@ impl OpenDataBlock {
     }
 
     /// Records the current `##DT` block can still take when the next byte goes
-    /// to `offset`: none if another group's records or another block follow it.
+    /// to `offset`: none if another group's records or another block follow it,
+    /// and always none when compressing (see [`NO_BLOCK`]).
     fn room_at(&self, offset: u64) -> usize {
         if self.record_size != 0 && self.start_pos + self.block_len() != offset {
             return 0;
         }
         self.room()
+    }
+
+    /// Records that can be added at once before a new block is needed.
+    fn batch_room(&self, offset: u64) -> usize {
+        if self.buffer.is_some() {
+            self.room()
+        } else {
+            self.room_at(offset)
+        }
     }
 
     /// Bytes of the current `##DT` block.
@@ -274,7 +300,7 @@ impl OpenDataBlock {
 
     /// Bytes of the group's records in all blocks.
     pub(super) fn data_len(&self) -> u64 {
-        self.data.offsets[self.data.offsets.len() - 1] + self.record_size as u64 * self.record_count
+        self.record_size as u64 * self.records()
     }
 
     /// Bytes of the `##DT` block at `index`.
@@ -289,12 +315,12 @@ impl OpenDataBlock {
     }
 
     /// The record in `record_buf` is written: its values may be, too.
-    fn keep_text(&mut self) {
+    pub(super) fn keep_text(&mut self) {
         self.signals.iter_mut().flatten().for_each(SignalStream::keep);
     }
 
     /// The record in `record_buf` is not written.
-    fn drop_text(&mut self) {
+    pub(super) fn drop_text(&mut self) {
         self.signals.iter_mut().flatten().for_each(SignalStream::undo);
     }
 
@@ -503,7 +529,7 @@ impl MdfWriter {
         let signals = (channels.iter().enumerate())
             .map(|(i, channel)| {
                 let position = ids.get(i).and_then(|id| self.get_block_position(id));
-                (channel.channel_type == 1).then(|| SignalStream::new(position))
+                (channel.channel_type == 1).then(|| SignalStream::new(position, self.compressor.is_some()))
             })
             .collect();
 
@@ -524,8 +550,9 @@ impl MdfWriter {
         Ok(())
     }
 
-    /// Write the header of a group's first `##DT` block, link it, and set the
-    /// group's record layout. The returned block has no channels yet.
+    /// Write the header of a group's first `##DT` block and link it (not when
+    /// compressing), and set the group's record layout. The returned block has
+    /// no channels yet.
     fn open_block(
         &mut self,
         dg_id: &str,
@@ -538,8 +565,25 @@ impl MdfWriter {
             (self.get_block_position(id)).ok_or_else(|| MdfError::InvalidArgument(format!("Block '{id}' not found")))
         };
         let (dg_position, cg_position) = (known(dg_id)?, known(cg_id)?);
-        let (dt_id, position) = self.write_dt_header()?;
-        self.update_block_link(dg_id, DG_DATA_LINK, &dt_id)?;
+        let link = dg_position + DG_DATA_LINK;
+        let record_size = record_id_len as usize + data_bytes as usize + invalidation_bytes as usize;
+        self.data_started = true;
+        // Records without bytes are only counted: there is nothing to compress.
+        let compress = self.compressor.is_some() && record_size > 0;
+        let (position, data) = if compress {
+            (NO_BLOCK, BlockChain::new(link, Some(record_zip_type(record_size))))
+        } else {
+            let (_, position) = self.write_dt_header()?;
+            self.update_link(link, position)?;
+            let data = BlockChain {
+                positions: vec![position],
+                offsets: vec![0],
+                listed: 1,
+                reachable: 1,
+                ..BlockChain::new(link, None)
+            };
+            (position, data)
+        };
         self.update_block_u8(dg_id, 56, record_id_len)?;
         // cg_data_bytes and cg_inval_bytes.
         self.update_block_u32(cg_id, 96, data_bytes)?;
@@ -548,19 +592,14 @@ impl MdfWriter {
         Ok(OpenDataBlock {
             cg_position,
             start_pos: position,
-            record_size: record_id_len as usize + data_bytes as usize + invalidation_bytes as usize,
+            record_size,
             record_count: 0,
             total_record_count: 0,
             channels: Vec::new(),
-            data: BlockChain {
-                positions: vec![position],
-                offsets: vec![0],
-                listed: 1,
-                reachable: 1,
-                ..BlockChain::new(dg_position + DG_DATA_LINK)
-            },
+            data,
             published_records: 0,
             record_buf: Vec::new(),
+            buffer: compress.then(Vec::new),
             encoders: Vec::new(),
             signals: Vec::new(),
         })
@@ -646,6 +685,14 @@ impl MdfWriter {
         Ok(())
     }
 
+    /// Write out what the compression has finished.
+    fn collect_if_due(&mut self) -> Result<(), MdfError> {
+        if self.compressor.as_mut().is_some_and(|compressor| compressor.is_due()) {
+            return self.collect(None);
+        }
+        Ok(())
+    }
+
     fn open_dt(&mut self, cg_id: &str) -> Result<&mut OpenDataBlock, MdfError> {
         opened(cg_id, self.open_dts.get_mut(cg_id))
     }
@@ -692,6 +739,9 @@ impl MdfWriter {
         // Encode first: a refused record must not start a new block.
         let text = encode(dt, values)?;
         if dt.room_at(self.offset) == 0 || text_is_due(self.pending_text, text) {
+            if dt.buffer.is_some() {
+                return self.buffer_one(cg_id, text);
+            }
             self.with_dt(cg_id, |writer, dt| writer.split_dt_block(dt, text))?;
             dt = self.open_dts.get_mut(cg_id).expect("found above");
         }
@@ -731,6 +781,7 @@ impl MdfWriter {
     /// Append whole records, as [`write_raw_record`](Self::write_raw_record)
     /// does one at a time.
     pub(crate) fn write_raw_records(&mut self, cg_id: &str, mut records: &[u8]) -> Result<(), MdfError> {
+        self.collect_if_due()?;
         while !records.is_empty() {
             let offset = self.offset;
             let dt = self.open_dt(cg_id)?;
@@ -738,13 +789,18 @@ impl MdfWriter {
             if size == 0 || !records.len().is_multiple_of(size) {
                 return Err(MdfError::InvalidArgument("raw record size mismatch".into()));
             }
-            let count = dt.room_at(offset).min(records.len() / size);
+            let count = dt.batch_room(offset).min(records.len() / size);
             if count == 0 {
-                self.with_dt(cg_id, |writer, dt| writer.split_dt_block(dt, 0))?;
+                self.with_dt(cg_id, |writer, dt| writer.make_room(dt))?;
                 continue;
             }
             let (now, rest) = records.split_at(count * size);
-            self.write_bytes(now)?;
+            if let Some(buffer) = &mut dt.buffer {
+                reserve(buffer, now.len());
+                buffer.extend_from_slice(now);
+            } else {
+                self.write_bytes(now)?;
+            }
             self.open_dt(cg_id)?.record_count += count as u64;
             records = rest;
         }
@@ -819,6 +875,9 @@ impl MdfWriter {
         self.typed_dt(cg_id)?;
         let written = self.with_dt(cg_id, |writer, dt| {
             check(dt)?;
+            if dt.buffer.is_some() {
+                return writer.buffer_batch(dt, records, encode);
+            }
             let mut buffer = Vec::new();
             // Records count once they are written.
             let mut buffered = 0;
@@ -852,6 +911,52 @@ impl MdfWriter {
             result
         });
         written.and(self.flush_if_due())
+    }
+
+    /// The end of `write_one` when compressing: buffer the record in the group's
+    /// `record_buf`, with `text` bytes of variable-length values.
+    fn buffer_one(&mut self, cg_id: &str, text: usize) -> Result<(), MdfError> {
+        let mut dt = opened(cg_id, self.open_dts.get_mut(cg_id))?;
+        let compressor = self.compressor.as_mut();
+        if dt.room() == 0
+            || text_is_due(self.pending_text, text)
+            || compressor.is_some_and(|compressor| compressor.is_due())
+        {
+            self.with_dt(cg_id, |writer, dt| writer.make_buffer_room(dt, text))?;
+            dt = opened(cg_id, self.open_dts.get_mut(cg_id))?;
+        }
+        dt.buffer_record();
+        self.pending_text += text;
+        self.flush_if_due()
+    }
+
+    /// `write_batch` when compressing.
+    fn buffer_batch<'a, T: 'a>(
+        &mut self,
+        dt: &mut OpenDataBlock,
+        records: impl IntoIterator<Item = &'a [T]>,
+        encode: fn(&mut OpenDataBlock, &[T]) -> Result<usize, MdfError>,
+    ) -> Result<(), MdfError> {
+        for record in records {
+            dt.check_count(record.len())?;
+            let text = encode(dt, record)?;
+            let ready = self.compressor.as_mut().is_some_and(|compressor| compressor.is_due());
+            if ready || dt.room() == 0 || text_is_due(self.pending_text, text) {
+                self.make_buffer_room(dt, text)?;
+            }
+            dt.buffer_record();
+            self.pending_text += text;
+        }
+        Ok(())
+    }
+
+    /// Make room for records without variable-length values.
+    fn make_room(&mut self, dt: &mut OpenDataBlock) -> Result<(), MdfError> {
+        if dt.buffer.is_some() {
+            self.make_buffer_room(dt, 0)
+        } else {
+            self.split_dt_block(dt, 0)
+        }
     }
 
     /// Close the current `##DT` block of a group and start the next one.
@@ -942,39 +1047,53 @@ impl MdfWriter {
     /// overhead.
     pub fn write_columns(&mut self, cg_id: &str, columns: &[ColumnData<'_>]) -> Result<(), MdfError> {
         self.typed_dt(cg_id)?;
+        self.collect_if_due()?;
         let written = self.with_dt(cg_id, |writer, dt| {
             let rows = check_columns(dt, columns)?;
-            let mut buffer = Vec::new();
+            // Without compression, the records on their way to the file.
+            let mut chunk = Vec::new();
             let mut row = 0;
             while row < rows {
-                let count = dt.room_at(writer.offset).min(rows - row);
+                let count = dt.batch_room(writer.offset).min(rows - row);
                 if count == 0 {
-                    writer.split_dt_block(dt, 0)?;
+                    writer.make_room(dt)?;
                     continue;
                 }
                 // Bytes between the channels stay zero: every chunk sets the
                 // same ones.
-                buffer.resize(count * dt.record_size, 0);
+                let (buffer, start) = match &mut dt.buffer {
+                    Some(buffer) => {
+                        let start = buffer.len();
+                        (buffer, start)
+                    }
+                    None => (&mut chunk, 0),
+                };
+                let end = start + count * dt.record_size;
+                reserve(buffer, end.saturating_sub(buffer.len()));
+                buffer.resize(end, 0);
+                let records = &mut buffer[start..];
                 for (column, encoder) in columns.iter().zip(&dt.encoders) {
                     let size = dt.record_size;
                     let rows = row..row + count;
                     match (column, encoder) {
                         (ColumnData::F64(values), ChannelEncoder::F64 { offset }) => {
-                            store_column::<_, 8, 8>(&mut buffer, size, *offset, &values[rows], f64::to_le_bytes);
+                            store_column::<_, 8, 8>(records, size, *offset, &values[rows], f64::to_le_bytes);
                         }
                         (ColumnData::F32(values), ChannelEncoder::F32 { offset }) => {
-                            store_column::<_, 4, 4>(&mut buffer, size, *offset, &values[rows], f32::to_le_bytes);
+                            store_column::<_, 4, 4>(records, size, *offset, &values[rows], f32::to_le_bytes);
                         }
                         (ColumnData::U64(values), ChannelEncoder::UInt { offset, bytes, .. }) => {
-                            store_integers(&mut buffer, size, (*offset, *bytes), &values[rows], u64::to_le_bytes);
+                            store_integers(records, size, (*offset, *bytes), &values[rows], u64::to_le_bytes);
                         }
                         (ColumnData::I64(values), ChannelEncoder::Int { offset, bytes, .. }) => {
-                            store_integers(&mut buffer, size, (*offset, *bytes), &values[rows], i64::to_le_bytes);
+                            store_integers(records, size, (*offset, *bytes), &values[rows], i64::to_le_bytes);
                         }
                         _ => unreachable!("refused by check_columns"),
                     }
                 }
-                writer.write_bytes(&buffer)?;
+                if dt.buffer.is_none() {
+                    writer.write_bytes(&chunk)?;
+                }
                 dt.record_count += count as u64;
                 row += count;
             }
@@ -1007,6 +1126,20 @@ impl MdfWriter {
     }
 
     fn finish_block(&mut self, dt: &mut OpenDataBlock) -> Result<(), MdfError> {
+        let compressed = dt.buffer.is_some();
+        if compressed {
+            self.submit_records(dt)?;
+            self.write_compressed()?;
+            // The records may refer to them.
+            self.publish_signal_streams()?;
+            self.claim_written(&mut dt.data);
+            if dt.data.positions.is_empty() {
+                // A group without records gets an empty ##DT block, as ever.
+                let (_, position) = self.write_dt_header()?;
+                dt.data.positions.push(position);
+                dt.data.offsets.push(0);
+            }
+        }
         // Blocks can only be empty after an error.
         let count = dt.data.positions.len();
         let mut used: Vec<usize> = (0..count).filter(|&i| dt.length_of(i) > HEADER_LEN as u64).collect();
@@ -1032,7 +1165,8 @@ impl MdfWriter {
                 DataListBlock::new_variable(positions, offsets)
             };
             let dl_id = self.next_id("dl");
-            self.write_block_with_id(&list.to_bytes()?, &dl_id)?
+            let list = self.write_block_with_id(&list.to_bytes()?, &dl_id)?;
+            self.write_list_head(&dt.data, list, equal)?
         };
         let mut signal_links = Vec::new();
         for stream in dt.signals.iter_mut().flatten() {
@@ -1046,8 +1180,10 @@ impl MdfWriter {
         for (link, address) in signal_links {
             self.update_link(link, address)?;
         }
-        self.patch_lengths(dt, count)?;
-        if count > 1 {
+        if !compressed {
+            self.patch_lengths(dt, count)?;
+        }
+        if count > 1 || compressed {
             self.update_link(dt.data.link, data)?;
         }
         self.update_link(dt.cg_position + CG_CYCLE_COUNT, dt.records())

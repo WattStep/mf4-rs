@@ -5,7 +5,7 @@ paths:
 
 # Writer (`src/writer/mdf_writer/`)
 
-- Split into `init.rs` (structure creation and linking), `data.rs` (record encoding and DT block management), `publish.rs` (making records readable while writing, `flush`, the interval), `io.rs` (low-level file I/O, alignment, link patching), `vlsd.rs` and `simple.rs`
+- Split into `init.rs` (structure creation and linking), `data.rs` (record encoding and DT block management), `publish.rs` (making records readable while writing, `flush`, the interval), `compress.rs` (`set_compression`, the threads and their queue), `io.rs` (low-level file I/O, alignment, link patching), `vlsd.rs` and `simple.rs`
 - Guarantees: little-endian encoding, 8-byte alignment, zero-padding
 - `simple.rs` holds the **contract writer API** (name-based, shared by all three languages): `set_start_time(ns)`, `add_channel_group(name)`, `add_channel(group, name, DataType)`, `add_time_channel` / `add_float_channel` / `add_float32_channel` / `add_int_channel` / `add_sint_channel` / `add_string_channel`, `add_linear_conversion(channel, offset, factor)`, `add_value_to_text_conversion(channel, mapping, default)`, `start_data_block(group)`. Channel linking is tracked by the writer itself (`cg_channel_ids`), so the bindings keep no ID maps.
 - Underneath: the closure-based building blocks `add_channel_group_with(prev, |cg| …)`, `add_channel_with(cg, prev, |ch| …)`, `set_start_time_with(…)`, `write_linear_conversion` / `write_value_to_text_conversion`, `start_data_block_with(dg, cg, record_id_len, channels)` / `start_data_block_for_cg(cg, record_id_len)`
@@ -40,6 +40,17 @@ A reader, or a crash, may come at any instant: nothing in the file may refer to 
 - `pending_text` counts the kept text of all streams together, so memory is bounded for any number of channels. An `##SD` block ends the current `##DT`, so all text is written at once, where a new `##DT` starts anyway; never write it out in `split_dt_block` without publishing, or alternating groups get an `##SD` per record
 - `write_signal_data` (raw records) writes full blocks but does not publish: the entry of a record may come after the record. A caller who flushes should write the entry first
 - `write_signal_stream` is for cut and merge, which have the whole stream in memory
+
+## Compression (`compress.rs`)
+
+- With `OpenDataBlock::buffer` set, records are collected per group and no `##DT` header is written: `dg_data` stays 0 until the first block is published. Groups without record bytes are written as without compression, and a group that ends without records gets an empty `##DT`
+- The writing thread writes `##DZ` blocks in the order they were submitted, so submit what a block depends on first: `submit_records` submits the text of the group (for raw records, all `signal_streams`) before the records. A written block of records may then always be published
+- `BlockChain::offsets` has every submitted block, `positions` only those that are written and claimed (`claim_written`, called by `list_blocks` and the finishing functions). `publish` counts the records of listed blocks, not those in buffers or in the queue
+- `make_buffer_room` runs where `split_dt_block` does otherwise. When 4 MB of text are pending, the records of the text groups are submitted too, so a crash loses little of a recording that is mostly text
+- A block that cannot be written stays at the front of the queue and is tried again by the next call; write calls refuse their record meanwhile, so memory does not grow. A panicked thread loses its block: every later call fails
+- `##HL` and all `##DL` of a chain must agree on the equal-length flag, and `hl_zip_type` with the blocks: records of one byte are not transposed (`record_zip_type`)
+- `room_at` runs for every record. It must stay as cheap as it is without compression (hence `NO_BLOCK`)
+- The layout of a compressed file depends on how fast the threads are; only its contents do not. Tests must not count on block positions or numbers of writes
 
 ## Building blocks
 

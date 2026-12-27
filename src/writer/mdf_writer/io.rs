@@ -278,6 +278,8 @@ impl MdfWriter {
             appended: 0..0,
             #[cfg(not(target_arch = "wasm32"))]
             flush_timer: None,
+            compressor: None,
+            data_started: false,
             block_positions: HashMap::new(),
             open_dts: HashMap::new(),
             unfinished_dts: HashMap::new(),
@@ -459,9 +461,14 @@ impl MdfWriter {
     fn finish_open_blocks(&mut self) -> Result<(), MdfError> {
         let mut result = Ok(());
         let mut groups: Vec<(u64, String)> = (self.open_dts.iter().chain(&self.unfinished_dts))
-            .map(|(id, dt)| (dt.data.positions[0], id.clone()))
+            .map(|(id, dt)| (dt.order(), id.clone()))
             .collect();
         groups.sort();
+        if self.compressor.is_some() {
+            // Let the threads work on all groups at once. What this cannot
+            // write is tried again, and reported, below.
+            let _ = self.submit_pending(None, true);
+        }
         for (_, id) in groups {
             result = result.and(self.finish_data_block(&id));
         }

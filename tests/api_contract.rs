@@ -117,6 +117,7 @@ fn class_methods_match_the_contract() {
     let contract = contract();
     let writer_files = [
         "src/writer/mdf_writer/init.rs",
+        "src/writer/mdf_writer/compress.rs",
         "src/writer/mdf_writer/data.rs",
         "src/writer/mdf_writer/io.rs",
         "src/writer/mdf_writer/publish.rs",

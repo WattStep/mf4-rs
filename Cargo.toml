@@ -79,6 +79,12 @@ unsafe_code = "deny"
 tiny_http = "0.12"
 tempfile = "3"
 
+# The tests compress and inflate a lot.
+[profile.dev.package.adler2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
 # wasm-pack post-processing: skip the wasm-opt download/step so the npm
 # package builds in restricted/offline environments. Re-enable if you want
 # binaryen size optimization during publishing.

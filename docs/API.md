@@ -411,7 +411,8 @@ finished one.
 - Text and byte values are written as they arrive, so memory use does not grow
   with the length of the recording. With compression, full blocks are
   compressed on other threads (not in TypeScript); a writer that is faster
-  than the compression waits for it.
+  than the compression waits for it. An error of writing a record may then
+  only be returned by a later call.
 - The TypeScript writer builds the file in memory, so nothing can read it
   before `finalize()`.
 

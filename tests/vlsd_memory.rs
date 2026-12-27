@@ -5,7 +5,8 @@
 //! (`cut` buffers the output's ##SD stream by design; the budget below allows
 //! for that buffer.)
 //!
-//! Writing variable-length values must not hold them all in memory either.
+//! Writing variable-length values must not hold them all in memory either, nor
+//! may a writer that is faster than the compression.
 //!
 //! A counting global allocator measures the peak heap growth of each call. The
 //! tests take turns, so nothing else allocates concurrently.
@@ -23,7 +24,7 @@ use mf4_rs::DataType;
 use mf4_rs::MdfError;
 use mf4_rs::MdfWriter;
 use mf4_rs::parsing::mdf_file::MdfFile;
-use mf4_rs::{DecodedValue, Mdf};
+use mf4_rs::{ColumnData, DecodedValue, Mdf};
 
 struct Counting;
 
@@ -190,4 +191,34 @@ fn a_long_text_recording_does_not_grow_the_writer() {
     let ((), long) = peak_growth(|| write(16_000));
     eprintln!("writing 14 MB / 112 MB of text: peak heap growth {short} / {long} bytes");
     assert!(long < 12 << 20, "writing 112 MB of text grew the heap by {long} bytes");
+}
+
+#[test]
+fn a_long_compressed_recording_does_not_grow_the_writer() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let rows = 1 << 17;
+    let mut seed = 1u64;
+    // Slow to compress, and written much faster than that.
+    let noise: Vec<u64> = (0..rows)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 40
+        })
+        .collect();
+    let write = |megabytes: usize| {
+        let mut w = MdfWriter::new(&tmp("compressed_growth.mf4")).unwrap();
+        w.set_compression(true).unwrap();
+        w.init_mdf_file().unwrap();
+        let g = w.add_channel_group(None).unwrap();
+        w.add_int_channel(&g, "v").unwrap();
+        w.start_data_block(&g).unwrap();
+        for _ in 0..megabytes {
+            w.write_columns(&g, &[ColumnData::U64(&noise)]).unwrap();
+        }
+        w.finalize().unwrap();
+    };
+    let ((), short) = peak_growth(|| write(60));
+    let ((), long) = peak_growth(|| write(180));
+    eprintln!("compressing 60 MB / 180 MB: peak heap growth {short} / {long} bytes");
+    assert!(long < 72 << 20, "writing 180 MB grew the heap by {long} bytes");
 }

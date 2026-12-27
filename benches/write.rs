@@ -701,6 +701,104 @@ fn bench_alternating_groups_400k() -> Result<(), MdfError> {
     Ok(())
 }
 
+/// Numbers as a recorder has them (time, a noisy sine, a counter, a status) and
+/// a text, with and without compression.
+fn bench_compression(compress: bool) -> Result<(), MdfError> {
+    let path = temp_path("wr_compressed");
+    let report = |name: &str, bytes: usize, times: &mut Vec<std::time::Duration>, size: u64| {
+        times.sort();
+        eprintln!(
+            "bench_compression {name}, {}: median={:.4}s ({:.0} MB/s), file {:.1} MB of {:.1} MB",
+            if compress { "on" } else { "off" },
+            times[times.len() / 2].as_secs_f64(),
+            bytes as f64 / times[times.len() / 2].as_secs_f64() / 1_048_576.0,
+            size as f64 / 1_048_576.0,
+            bytes as f64 / 1_048_576.0,
+        );
+    };
+
+    let n = 4_000_000usize;
+    let time: Vec<f64> = (0..n).map(|i| i as f64 * 0.001).collect();
+    let mut seed = 1u64;
+    let sine: Vec<f64> = (time.iter())
+        .map(|t| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // As a 16-bit converter delivers it.
+            ((t.sin() * 20_000.0) + (seed >> 60) as f64).round() * 0.01
+        })
+        .collect();
+    let counter: Vec<u64> = (0..n as u64).collect();
+    let status: Vec<u64> = (0..n as u64).map(|i| i / 10_000 % 4).collect();
+    let (mut times, mut size) = (Vec::new(), 0);
+    for _ in 0..3 {
+        cleanup(&path);
+        let mut w = MdfWriter::new(path.to_str().unwrap())?;
+        w.set_compression(compress)?;
+        w.init_mdf_file()?;
+        let g = w.add_channel_group(Some("G"))?;
+        w.add_time_channel(&g, "Time")?;
+        w.add_float_channel(&g, "Sine")?;
+        w.add_int_channel(&g, "Counter")?;
+        w.add_int_channel(&g, "Status")?;
+        w.start_data_block(&g)?;
+        let start = std::time::Instant::now();
+        for rows in (0..n).step_by(10_000).map(|i| i..i + 10_000) {
+            w.write_columns(
+                &g,
+                &[
+                    ColumnData::F64(&time[rows.clone()]),
+                    ColumnData::F64(&sine[rows.clone()]),
+                    ColumnData::U64(&counter[rows.clone()]),
+                    ColumnData::U64(&status[rows]),
+                ],
+            )?;
+        }
+        w.finalize()?;
+        times.push(start.elapsed());
+        size = std::fs::metadata(&path)?.len();
+    }
+    report("numbers", n * 32, &mut times, size);
+
+    let n = 1_000_000usize;
+    let texts: Vec<String> = (0..1000)
+        .map(|i| {
+            format!(
+                "sensor {i} reports state {} at step {}",
+                ["ok", "warm", "hot"][i % 3],
+                i * 7919
+            )
+        })
+        .collect();
+    let (mut times, mut bytes) = (Vec::new(), 0);
+    for _ in 0..3 {
+        cleanup(&path);
+        let mut w = MdfWriter::new(path.to_str().unwrap())?;
+        w.set_compression(compress)?;
+        w.init_mdf_file()?;
+        let g = w.add_channel_group(Some("G"))?;
+        w.add_time_channel(&g, "Time")?;
+        w.add_string_channel(&g, "Text")?;
+        w.start_data_block(&g)?;
+        bytes = 0;
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            let text = &texts[i * 31 % texts.len()];
+            bytes += 20 + text.len();
+            let record = [
+                DecodedValue::Float(i as f64 * 0.001),
+                DecodedValue::String(text.clone()),
+            ];
+            w.write_record(&g, &record)?;
+        }
+        w.finalize()?;
+        times.push(start.elapsed());
+        size = std::fs::metadata(&path)?.len();
+    }
+    report("text", bytes, &mut times, size);
+    cleanup(&path);
+    Ok(())
+}
+
 fn main() -> Result<(), MdfError> {
     bench_write_record_f64_100k()?;
     bench_write_record_f64_1m()?;
@@ -717,5 +815,7 @@ fn main() -> Result<(), MdfError> {
     bench_write_text(10_000)?;
     bench_write_text(1_000_000)?;
     bench_chunked_vs_single_1m()?;
+    bench_compression(false)?;
+    bench_compression(true)?;
     Ok(())
 }

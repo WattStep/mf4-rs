@@ -33,8 +33,17 @@ impl MdfWriter {
     ///
     /// Without this call, records become readable at every full block (4 MB of
     /// a group's records). Before `init_mdf_file` there is nothing to write.
+    ///
+    /// With [`set_compression`](Self::set_compression) it waits for the
+    /// compression. What is in memory becomes a block of its own, so flushing
+    /// often makes the file larger.
     pub fn flush(&mut self, sync: bool) -> Result<(), MdfError> {
-        self.publish(None, sync)?;
+        let mut written = Ok(());
+        if self.compressor.is_some() {
+            written = self.submit_pending(None, true).and_then(|()| self.write_compressed());
+        }
+        // After an error, at least what is written.
+        written.and(self.publish(None, sync))?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(timer) = &mut self.flush_timer {
             timer.last = Instant::now();
@@ -87,7 +96,8 @@ impl MdfWriter {
     }
 
     /// Make all records written so far reachable: those of the open groups and
-    /// of `current`, a group taken out of `open_dts`.
+    /// of `current`, a group taken out of `open_dts`. When compressing, those in
+    /// written blocks.
     pub(super) fn publish(&mut self, current: Option<&mut OpenDataBlock>, sync: bool) -> Result<(), MdfError> {
         if !self.live {
             return self.write_out(sync);
@@ -145,7 +155,7 @@ impl MdfWriter {
 
     /// Run `work` on the streams and groups with something to publish, in the
     /// order they are in the file.
-    fn with_unpublished(
+    pub(super) fn with_unpublished(
         &mut self,
         current: Option<&mut OpenDataBlock>,
         work: impl FnOnce(&mut Self, &mut [&mut SignalStream], &mut [&mut OpenDataBlock]) -> Result<(), MdfError>,
@@ -155,7 +165,7 @@ impl MdfWriter {
         let mut blocks: Vec<&mut OpenDataBlock> = (open.values_mut().chain(current))
             .filter(|dt| dt.records() != dt.published_records || dt.has_pending_text())
             .collect();
-        blocks.sort_by_key(|dt| dt.data.positions[0]);
+        blocks.sort_by_key(|dt| dt.order());
         let mut streams: Vec<&mut SignalStream> = signals.values_mut().collect();
         streams.sort_by_key(|stream| stream.link());
         let start = self.offset;
@@ -195,6 +205,7 @@ impl MdfWriter {
     /// Write the list of the blocks of `chain` that no list names yet. A first
     /// block that is still alone needs none.
     fn list_blocks(&mut self, chain: &mut BlockChain) -> Result<(), MdfError> {
+        self.claim_written(chain);
         if chain.is_listed() {
             return Ok(());
         }
@@ -217,7 +228,7 @@ impl MdfWriter {
             None => 0,
         };
         let mut positions = chain.positions[first..].to_vec();
-        let mut offsets = chain.offsets[first..].to_vec();
+        let mut offsets = chain.offsets[first..chain.positions.len()].to_vec();
         if let Some(offset) = next {
             positions.push(0);
             offsets.push(offset);
@@ -237,7 +248,10 @@ impl MdfWriter {
     pub(super) fn append_to_chain(&mut self, chain: &mut BlockChain, list: u64) -> Result<(), MdfError> {
         match (chain.last_list, chain.unlinked) {
             // Instead of a first block, if that is not linked yet.
-            (None, _) => chain.unlinked = Some((chain.link, list)),
+            (None, _) => {
+                let head = self.write_list_head(chain, list, false)?;
+                chain.unlinked = Some((chain.link, head));
+            }
             (Some(last), None) => chain.unlinked = Some((last + DL_NEXT_LINK, list)),
             (Some(last), Some(_)) => self.patch_unlinked(last + DL_NEXT_LINK, list)?,
         }
@@ -281,6 +295,8 @@ impl MdfWriter {
         let listed = dt.data.listed;
         let records = match dt.data.offsets.get(listed) {
             Some(&end) => end / dt.record_size as u64,
+            // The records in the buffer are not in a block yet.
+            None if dt.buffer.is_some() => dt.total_record_count,
             None => dt.records(),
         };
         if records == dt.published_records || dt.has_pending_text() {
@@ -290,7 +306,9 @@ impl MdfWriter {
         for chain in dt.signals.iter_mut().flatten().filter_map(SignalStream::chain) {
             self.link_chain(chain)?;
         }
-        self.patch_lengths(dt, listed)?;
+        if dt.buffer.is_none() {
+            self.patch_lengths(dt, listed)?;
+        }
         self.link_chain(&mut dt.data)?;
         self.update_link(dt.cg_position + CG_CYCLE_COUNT, records)?;
         dt.published_records = records;
@@ -299,9 +317,10 @@ impl MdfWriter {
 }
 
 impl BlockChain {
-    pub(super) fn new(link: u64) -> Self {
+    pub(super) fn new(link: u64, zip_type: Option<u8>) -> Self {
         BlockChain {
             link,
+            zip_type,
             positions: Vec::new(),
             offsets: Vec::new(),
             listed: 0,

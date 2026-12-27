@@ -7,6 +7,7 @@ use crate::error::MdfError;
 use crate::writer::mdf_writer::data::ChannelEncoder;
 use crate::writer::mdf_writer::vlsd::SignalStream;
 
+mod compress;
 /// Data blocks and records.
 pub mod data;
 mod init;
@@ -25,13 +26,17 @@ struct OpenDataBlock {
     /// Total number of records written across all DT blocks for this group
     total_record_count: u64,
     channels: Vec<ChannelBlock>,
-    /// The group's `##DT` blocks, the current one last.
+    /// The group's `##DT` blocks, the current one last. When compressing: the
+    /// `##DZ` blocks given to the compression so far.
     data: BlockChain,
     /// The group's record count in the file.
     published_records: u64,
     /// The record being encoded. Every record sets all channels, and the bytes
     /// between them stay zero, so it is never cleared. Empty for raw records.
     record_buf: Vec<u8>,
+    /// When compressing: the last `record_count` records, which are not in any
+    /// block yet. `None` if records go straight to the file.
+    buffer: Option<Vec<u8>>,
     /// Precomputed per-channel encoders
     encoders: Vec<ChannelEncoder>,
     /// The values of each variable-length channel (channel_type == 1), `None`
@@ -44,8 +49,11 @@ struct OpenDataBlock {
 struct BlockChain {
     /// The link field that leads to the stream: `dg_data` or `cn_data`.
     link: u64,
+    /// `hl_zip_type` if the blocks are compressed.
+    zip_type: Option<u8>,
     positions: Vec<u64>,
-    /// Where the data of each block starts in the stream.
+    /// Where the (uncompressed) data of each block starts in the stream. More
+    /// than `positions` while blocks are being compressed.
     offsets: Vec<u64>,
     /// The first blocks that a written `##DL` names. A block that is alone
     /// needs none: the link field leads there.
@@ -74,6 +82,10 @@ pub struct MdfWriter {
     appended: std::ops::Range<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     flush_timer: Option<publish::FlushTimer>,
+    /// Set when compressing.
+    compressor: Option<compress::Compressor>,
+    /// Whether a data block or signal data was ever started.
+    data_started: bool,
     block_positions: HashMap<String, u64>,
     /// How many ids [`MdfWriter::next_id`] has given out per prefix.
     id_counters: HashMap<&'static str, usize>,

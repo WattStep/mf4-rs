@@ -344,7 +344,7 @@ impl InflatedAhead {
     }
 }
 
-/// Records whose bytes [`untranspose`] puts back at once.
+/// Records whose bytes [`untranspose`] and [`transpose`] move at once.
 const TILE_ROWS: usize = 512;
 
 /// Undo the `##DZ` transposition: the first `rows · cols` bytes hold a
@@ -378,11 +378,17 @@ fn transpose(data: &[u8], cols: usize) -> Vec<u8> {
     }
     let rows = data.len() / cols;
     let body = rows * cols;
-    let mut out = Vec::with_capacity(data.len());
-    for c in 0..cols {
-        out.extend((0..rows).map(|r| data[r * cols + c]));
+    let mut out = vec![0u8; data.len()];
+    // By tiles, as in `untranspose`.
+    for (tile, records) in data[..body].chunks(TILE_ROWS.min(rows) * cols).enumerate() {
+        for (c, column) in out[..body].chunks_exact_mut(rows).enumerate() {
+            let column = &mut column[tile * TILE_ROWS..];
+            for (record, byte) in records.chunks_exact(cols).zip(column) {
+                *byte = record[c];
+            }
+        }
     }
-    out.extend_from_slice(&data[body..]);
+    out[body..].copy_from_slice(&data[body..]);
     out
 }
 

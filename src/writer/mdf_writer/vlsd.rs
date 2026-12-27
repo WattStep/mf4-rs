@@ -8,6 +8,7 @@ use super::*;
 use crate::blocks::channel_block::CN_DATA_LINK;
 use crate::blocks::common::BlockHeader;
 use crate::blocks::data_list_block::DataListBlock;
+use crate::blocks::dz_block::ZIP_TYPE_DEFLATE;
 
 /// Maximum payload size of a single ##SD fragment before we split into a new
 /// fragment and chain via ##DL. Mirrors the DT splitting threshold used in
@@ -30,6 +31,8 @@ pub(super) struct SignalStream {
     /// Written blocks. `None` for a channel without a block in this file,
     /// whose values are dropped.
     chain: Option<BlockChain>,
+    /// Whether blocks are written by the compression, not from `pending`.
+    compressed: bool,
     /// Entries that are not in a block yet.
     pending: Vec<u8>,
     /// Bytes of `pending` that belong to written records.
@@ -40,9 +43,11 @@ pub(super) struct SignalStream {
 
 impl SignalStream {
     /// For the channel block at `position`.
-    pub(super) fn new(position: Option<u64>) -> Self {
+    pub(super) fn new(position: Option<u64>, compressed: bool) -> Self {
+        let zip_type = compressed.then_some(ZIP_TYPE_DEFLATE);
         SignalStream {
-            chain: position.map(|position| BlockChain::new(position + CN_DATA_LINK)),
+            chain: position.map(|position| BlockChain::new(position + CN_DATA_LINK, zip_type)),
+            compressed,
             pending: Vec::new(),
             kept: 0,
             start: 0,
@@ -69,8 +74,29 @@ impl SignalStream {
         self.pending.truncate(self.kept);
     }
 
+    /// Bytes of the kept entries.
+    pub(super) fn kept(&self) -> usize {
+        self.kept
+    }
+
+    /// Where the kept entries start in the stream.
+    pub(super) fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Take the kept entries out of the stream.
+    pub(super) fn take_kept(&mut self) -> Vec<u8> {
+        let rest = self.pending.split_off(self.kept);
+        self.start += self.kept as u64;
+        self.kept = 0;
+        std::mem::replace(&mut self.pending, rest)
+    }
+
+    /// Whether values of records that could be published are not in a listed
+    /// block. When compressing, records are written after their values, so
+    /// those that are still in memory belong to later records.
     pub(super) fn is_pending(&self) -> bool {
-        self.kept > 0 || self.chain.as_ref().is_some_and(|chain| !chain.is_listed())
+        (self.kept > 0 && !self.compressed) || self.chain.as_ref().is_some_and(|chain| !chain.is_listed())
     }
 
     pub(super) fn link(&self) -> Option<u64> {
@@ -98,8 +124,9 @@ impl MdfWriter {
         let position = self
             .get_block_position(cn_id)
             .ok_or_else(|| MdfError::InvalidArgument(format!("Channel block '{cn_id}' not found")))?;
-        self.signal_streams
-            .insert(cn_id.to_string(), SignalStream::new(Some(position)));
+        let stream = SignalStream::new(Some(position), self.compressor.is_some());
+        self.signal_streams.insert(cn_id.to_string(), stream);
+        self.data_started = true;
         Ok(())
     }
 
@@ -112,7 +139,14 @@ impl MdfWriter {
         }
         let length = entry_length(payload)?;
         let size = length.len() + payload.len();
-        if text_is_due(self.pending_text, size) {
+        if let Some(compressor) = &mut self.compressor {
+            if text_is_due(self.pending_text, size) {
+                self.submit_pending(None, false)?;
+                self.collect(None)?;
+            } else if compressor.is_due() {
+                self.collect(None)?;
+            }
+        } else if text_is_due(self.pending_text, size) {
             // Not published: a record may be waiting for this entry.
             self.write_pending()?;
         }
@@ -143,9 +177,10 @@ impl MdfWriter {
         result
     }
 
-    /// Write the kept entries of `stream` as one `##SD` block.
+    /// Write the kept entries of `stream` as one `##SD` block. When compressing
+    /// that is done elsewhere.
     pub(super) fn write_signal_entries(&mut self, stream: &mut SignalStream) -> Result<(), MdfError> {
-        if stream.kept == 0 {
+        if stream.kept == 0 || stream.compressed {
             return Ok(());
         }
         if let Some(chain) = &mut stream.chain {
@@ -166,10 +201,15 @@ impl MdfWriter {
     /// Write the rest of `stream` and the final list of its blocks. Returns the
     /// link field of the channel and the address to put there.
     pub(super) fn complete_signal(&mut self, stream: &mut SignalStream) -> Result<Option<(u64, u64)>, MdfError> {
+        if stream.compressed {
+            self.submit_stream(stream)?;
+            self.write_compressed()?;
+        }
         self.write_signal_entries(stream)?;
         let Some(chain) = &mut stream.chain else {
             return Ok(None);
         };
+        self.claim_written(chain);
         let address = match chain.positions[..] {
             // Even a channel without values gets a block.
             [] => {
@@ -180,7 +220,8 @@ impl MdfWriter {
             _ => {
                 let list = DataListBlock::new_variable(chain.positions.clone(), chain.offsets.clone());
                 let dl_id = self.next_id("dl");
-                self.write_block_with_id(&list.to_bytes()?, &dl_id)?
+                let list = self.write_block_with_id(&list.to_bytes()?, &dl_id)?;
+                self.write_list_head(chain, list, false)?
             }
         };
         Ok(Some((chain.link, address)))
