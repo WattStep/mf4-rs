@@ -202,6 +202,7 @@ export interface WasmMdfWriter {
     comment: string | undefined,
     compress: boolean,
   ): number;
+  setCompression(enabled: boolean): void;
   startDataBlock(group_id: string): void;
   writeRecord(group_id: string, values: unknown): void;
   writeColumns(group_id: string, columns: unknown): void;

@@ -18,9 +18,10 @@ import { buildListData, le, rawBlock } from "./list-data-fixture";
 
 const RECORDS = 3000;
 
-function buildSource(): Uint8Array {
+function buildSource(compression = false): Uint8Array {
   const w = new MdfWriter();
   w.initMdfFile();
+  w.setCompression(compression);
   const fast = w.addChannelGroup("Fast");
   w.addTimeChannel(fast, "Time");
   w.addFloatChannel(fast, "Value");
@@ -204,4 +205,30 @@ test("MDF 4.2 ##LD lists of compressed ##DV / ##DI blocks read like the original
     }
   }
   for (const m of [plain, mdf, lazy]) m.dispose();
+});
+
+test("setCompression gives a smaller file with the same values", async () => {
+  const plain = buildSource();
+  const compressed = buildSource(true);
+  assert.ok(compressed.length < plain.length / 2, `${compressed.length} of ${plain.length} bytes`);
+  const expected = Mdf.fromBytes(plain);
+  const mdf = Mdf.fromBytes(compressed);
+  const lazy = await MdfIndex.fromRangeSource(new BytesRangeSource(compressed));
+  for (const name of ["Time", "Value", "Count", "Label", "Temp"]) {
+    assert.deepEqual(mdf.read(name), expected.read(name), name);
+    assert.deepEqual(await lazy.read(name), expected.read(name), `${name} (MdfIndex)`);
+  }
+  for (const reader of [expected, mdf, lazy]) reader.dispose();
+});
+
+test("setCompression is refused after startDataBlock", () => {
+  const w = new MdfWriter();
+  w.initMdfFile();
+  const g = w.addChannelGroup();
+  w.addFloatChannel(g, "Value");
+  w.setCompression(true);
+  w.setCompression(false);
+  w.startDataBlock(g);
+  assert.throws(() => w.setCompression(true), /before the first start_data_block/);
+  w.dispose();
 });

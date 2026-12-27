@@ -130,7 +130,15 @@ export class MdfWriter {
     return this.#wasm.addAttachment(fileName, asBytes(data), options.mimeType, options.comment, options.compress ?? false);
   }
 
-  /** Open a fresh `##DT` data block for a channel group. */
+  /**
+   * Compress the records and the text while writing (`##DZ` blocks). Off by
+   * default. Call before the first `startDataBlock`.
+   */
+  setCompression(enabled: boolean): void {
+    this.#wasm.setCompression(enabled);
+  }
+
+  /** Open a data block for a channel group. */
   startDataBlock(groupId: string): void {
     this.#wasm.startDataBlock(groupId);
   }

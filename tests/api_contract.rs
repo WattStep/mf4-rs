@@ -526,10 +526,11 @@ fn every_reader_gives_the_same_answers() -> Result<(), MdfError> {
 // reproduce tests/contract/golden.json. Regenerate the golden file with
 // `UPDATE_GOLDEN=1 cargo test --test api_contract` after an intended change.
 
-fn build_scenario_file(path: &Path) -> Result<(), MdfError> {
+fn build_scenario_file(path: &Path, compression: bool) -> Result<(), MdfError> {
     let mut w = MdfWriter::new(path.to_str().unwrap())?;
     w.init_mdf_file()?;
     w.set_start_time(1_700_000_000_123_456_789)?;
+    w.set_compression(compression)?;
 
     w.add_attachment(
         "notes.txt",
@@ -796,7 +797,7 @@ fn golden_reads_match_without_cycle_counts() -> Result<(), MdfError> {
     );
     let dir = tempfile::tempdir().map_err(MdfError::IOError)?;
     let path = dir.path().join("scenario.mf4");
-    build_scenario_file(&path)?;
+    build_scenario_file(&path, false)?;
     let mut bytes = std::fs::read(&path).unwrap();
     for at in (0..bytes.len() - 104).step_by(8) {
         if bytes[at..].starts_with(b"##CG") {
@@ -825,29 +826,39 @@ fn golden_dump_matches() -> Result<(), MdfError> {
     let scenario: Value =
         serde_json::from_str(&std::fs::read_to_string(root().join("tests/contract/scenario.json")).unwrap()).unwrap();
     let dir = tempfile::tempdir().map_err(MdfError::IOError)?;
-    let path = dir.path().join("scenario.mf4");
-    build_scenario_file(&path)?;
-    let path = path.to_str().unwrap();
+    let mut answers = Vec::new();
+    for compression in scenario["compression"].as_array().unwrap() {
+        let compression = compression.as_bool().unwrap();
+        let path = dir.path().join(format!("scenario_{compression}.mf4"));
+        build_scenario_file(&path, compression)?;
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.windows(4).any(|w| w == b"##DZ"), compression);
+        let path = path.to_str().unwrap();
 
-    let mut mdf = Mdf::from_file(path)?;
-    let mut index = MdfIndex::from_file(path)?;
-    let from_mdf = dump(&mut mdf, &scenario);
-    let from_index = dump(&mut index, &scenario);
-    assert_eq!(from_index, from_mdf, "Mdf and MdfIndex disagree");
+        let mut mdf = Mdf::from_file(path)?;
+        let mut index = MdfIndex::from_file(path)?;
+        let from_mdf = dump(&mut mdf, &scenario);
+        let from_index = dump(&mut index, &scenario);
+        assert_eq!(from_index, from_mdf, "Mdf and MdfIndex disagree");
+        answers.push(from_mdf);
+    }
 
     let golden_path = root().join("tests/contract/golden.json");
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
-        let text = serde_json::to_string_pretty(&from_mdf).unwrap();
+        let text = serde_json::to_string_pretty(&answers[0]).unwrap();
         std::fs::write(&golden_path, text + "\n").map_err(MdfError::IOError)?;
     }
     let golden: Value =
         serde_json::from_str(&std::fs::read_to_string(&golden_path).map_err(MdfError::IOError)?).unwrap();
-    assert_eq!(
-        from_mdf,
-        canonical(golden),
-        "the Rust answers differ from tests/contract/golden.json — if the change is intended, \
-         regenerate it with UPDATE_GOLDEN=1 and make sure the Python and TypeScript tests still match"
-    );
+    let golden = canonical(golden);
+    for (answers, compression) in answers.iter().zip(scenario["compression"].as_array().unwrap()) {
+        assert_eq!(
+            answers, &golden,
+            "the Rust answers (compression: {compression}) differ from tests/contract/golden.json — if the \
+             change is intended, regenerate it with UPDATE_GOLDEN=1 and make sure the Python and TypeScript \
+             tests still match"
+        );
+    }
     Ok(())
 }
 

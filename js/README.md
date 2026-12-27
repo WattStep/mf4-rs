@@ -127,6 +127,9 @@ await writeFile("./out.mf4", bytes);
 writer.dispose();
 ```
 
+Call `writer.setCompression(true)` before the first `startDataBlock` to compress
+the data while it is written.
+
 ## Remote reads with `MdfIndex`
 
 `MdfIndex` is a self-contained, JSON-serialisable index: build it once from
@@ -392,7 +395,8 @@ The full specification, shared with Rust and Python, is
   `addChannelGroup`, `setChannelGroupComment`, `addChannel`, `addTimeChannel`,
   `addFloatChannel`, `addFloat32Channel`, `addIntChannel`, `addSintChannel`,
   `addStringChannel`, `setTimeChannel`, `addLinearConversion`,
-  `addValueToTextConversion`, `addAttachment`, `startDataBlock`, `writeRecord`, `writeColumns`,
+  `addValueToTextConversion`, `addAttachment`, `setCompression`, `startDataBlock`,
+  `writeRecord`, `writeColumns`,
   `finishDataBlock`, `finalize()` (returns the file as a `Uint8Array`),
   `dispose()`.
 - `ReadOptions` — `{ group, startTime, endTime }` or

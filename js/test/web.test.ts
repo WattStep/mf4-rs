@@ -32,7 +32,7 @@ test(
   { skip: webBuilt ? false : "web build not present (run `npm run build:web`)" },
   async () => {
     const web = await dynamicImport(pathToFileURL(distWeb).href);
-    const { init, Mdf, MdfIndex, BytesRangeSource, FetchRangeSource, toColumnOriented } = web;
+    const { init, Mdf, MdfIndex, MdfWriter, BytesRangeSource, FetchRangeSource, toColumnOriented } = web;
 
     // The web entry exports exactly what the API contract lists.
     const contract = JSON.parse(
@@ -51,6 +51,27 @@ test(
     const mdf = Mdf.fromBytes(bytes);
     assert.deepEqual(Array.from(mdf.values("Value")), values);
     mdf.dispose();
+
+    // Compression while writing, and the error when it is too late.
+    const write = (compression: boolean): Uint8Array => {
+      const w = new MdfWriter();
+      w.initMdfFile();
+      w.setCompression(compression);
+      const g = w.addChannelGroup();
+      w.addFloatChannel(g, "Value");
+      w.startDataBlock(g);
+      assert.throws(() => w.setCompression(true), /before the first start_data_block/);
+      w.writeColumns(g, [Float64Array.from({ length: 5000 }, (_, i) => i % 50)]);
+      const file = w.finalize();
+      w.dispose();
+      return file;
+    };
+    const [plainFile, compressedFile] = [write(false), write(true)];
+    assert.ok(compressedFile.length < plainFile.length / 2);
+    const [plainMdf, compressedMdf] = [Mdf.fromBytes(plainFile), Mdf.fromBytes(compressedFile)];
+    assert.deepEqual(compressedMdf.values("Value"), plainMdf.values("Value"));
+    plainMdf.dispose();
+    compressedMdf.dispose();
 
     // Column-oriented conversion through the web build.
     const column = toColumnOriented(bytes);

@@ -141,6 +141,8 @@ writer.finalize()?;
 
 For bulk data use `write_columns` (one slice per channel). The closure-based building blocks (`add_channel_with`, `add_channel_group_with`, …) remain available when you need full control over the written blocks.
 
+`set_compression(true)` compresses the data while it is written. During a long recording, `flush(false)` or `set_flush_interval(Some(1.0), false)` makes the records so far readable for other programs and safe against a crash. A file is marked as unfinalized until `finalize`; `repair_file("crashed.mf4", "repaired.mf4")` finishes one that never got there.
+
 #### Reading a file
 ```rust
 use mf4_rs::{Mdf, ReadOptions};
@@ -306,6 +308,11 @@ writer.start_data_block(group)
 writer.write_record(group, [0.1, 42.0])      # plain values, one per channel
 writer.finish_data_block(group)
 writer.finalize()
+
+# For long recordings:
+#   writer.set_compression(True)        before start_data_block: smaller files
+#   writer.set_flush_interval(1.0)      or writer.flush(): records survive a crash
+#   mf4_rs.repair_file("crashed.mf4", "repaired.mf4")   if finalize() never ran
 
 # Reading a file
 mdf = mf4_rs.Mdf.from_file("output.mf4")

@@ -17,7 +17,7 @@ paths:
 - `Signal` (struct `PySignal`) - `name`, `unit`, `timestamps` (numpy `float64`), `values` (numpy `float64`, or an `object` array for text/bytes), `__len__`, `to_series()` (pandas Series; `DatetimeIndex` from a Rust-computed `datetime64[ns]` array when the file has a start time)
 - Exceptions: `MdfException` (base) and `ChannelNotFoundError(MdfException)`, mapped in `impl From<MdfError> for PyErr`
 - File errors name the file: `MdfError::at_path` (opening, creating) and `in_file` (parsing) in the core
-- Everything that reads or writes files releases the GIL (`py.detach`). `from_bytes` copies the bytes first and does not
+- Everything that reads or writes files releases the GIL (`py.detach`), but `MdfWriter` cannot: the core writer is not `Send`. `from_bytes` copies the bytes first and does not either
 - There are **no** `DecodedValue` / `DataType` wrapper classes and no `create_*` helper functions any more.
 - Every method or function with optional arguments needs `#[pyo3(signature = (…, x=None))]`; PyO3 has no implicit default for `Option<T>`. `src/bin/stub_gen.rs` adds only the exception classes, which the macros do not know.
 - Index reads and `Mdf.read` / `Mdf.values` release the GIL while decoding; keep it that way.

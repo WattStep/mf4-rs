@@ -1,5 +1,5 @@
-"""``cut_mdf_by_time``, ``merge_files`` and ``to_column_oriented`` checked
-against asammdf.
+"""``cut_mdf_by_time``, ``merge_files``, ``to_column_oriented`` and
+``repair_file`` checked against asammdf.
 
 The sources are written by asammdf. Each output must read the same in asammdf
 and in mf4_rs, and equal what asammdf's own ``cut`` / ``concatenate`` produce.
@@ -9,6 +9,7 @@ Exits 0 (skip) if mf4_rs, asammdf or numpy are not importable.
 
 from __future__ import annotations
 
+import faulthandler
 import os
 import shutil
 import sys
@@ -204,7 +205,72 @@ def test_output_may_be_the_input(d: str) -> None:
         check(link, expected, f"{name} onto a hard link of its input")
 
 
+def write_unfinalized(path: str, n: int, compression: bool = False) -> dict:
+    """The file of a recording that was never finalized, all in one flush."""
+    w = mf4_rs.MdfWriter(path)
+    w.init_mdf_file()
+    w.set_compression(compression)
+    g = w.add_channel_group("Engine")
+    w.add_time_channel(g, "Time")
+    w.add_float_channel(g, "Speed")
+    w.add_string_channel(g, "Label")
+    w.start_data_block(g)
+    t = np.arange(n) * 0.5
+    labels = np.array([f"lbl-{i % 37}" for i in range(n)])
+    for i in range(n):
+        w.write_record(g, [t[i], t[i] * 3, str(labels[i])])
+    w.flush()
+    return {"Speed": (t, t * 3), "Label": (t, labels)}
+
+
+def test_repair(d: str) -> None:
+    src, out = os.path.join(d, "a.mf4"), os.path.join(d, "out.mf4")
+    n = 5000
+    for compression in (False, True):
+        what = f"repair, compression {compression}"
+        expected = write_unfinalized(src, n, compression)
+        report = mf4_rs.repair_file(src, out)
+        got = (report.records, report.recovered_records, report.dropped_bytes, report.lost_channels)
+        assert got == (n, 0, 0, []), f"{what}: {report}"
+        check(out, expected, what)
+        # Its result is intact: copied unchanged.
+        again = os.path.join(d, "again.mf4")
+        assert mf4_rs.repair_file(out, again).records == n
+        with open(out, "rb") as a, open(again, "rb") as b:
+            assert a.read() == b.read(), what
+        # Onto the input.
+        mf4_rs.repair_file(src, src)
+        check(src, expected, f"{what} onto its input")
+
+    # A file cut off within its last block of records.
+    expected = write_unfinalized(src, n)
+    os.truncate(src, os.path.getsize(src) - 24 * 100 - 5)
+    report = mf4_rs.repair_file(src, out)
+    assert 0 < report.records < n and report.dropped_bytes > 0, str(report)
+    check(out, {k: (t[: report.records], v[: report.records]) for k, (t, v) in expected.items()}, "cut off")
+
+
+def test_repair_refuses(d: str) -> None:
+    out = os.path.join(d, "out.mf4")
+    with open(out, "wb") as f:
+        f.write(b"kept")
+    text = os.path.join(d, "text.mf4")
+    with open(text, "wb") as f:
+        f.write(b"not an MDF file" * 100)
+    for src in (text, os.path.join(d, "missing.mf4")):
+        try:
+            mf4_rs.repair_file(src, out)
+        except mf4_rs.MdfException as e:
+            assert os.path.basename(src) in str(e), str(e)
+        else:
+            raise AssertionError(f"repaired {src}")
+        with open(out, "rb") as f:
+            assert f.read() == b"kept"
+
+
 def main() -> int:
+    # A hang in either library ends the run.
+    faulthandler.dump_traceback_later(900, exit=True)
     failed = 0
     for test in [v for k, v in globals().items() if k.startswith("test_")]:
         with tempfile.TemporaryDirectory() as d:

@@ -6,8 +6,11 @@
     "here with both Mdf and MdfIndex, and must reproduce tests/contract/golden.json.",
     "A `group` is a group name (string) or a position in groups() (number): the file",
     "has two groups named \"Engine\" (positions 0 and 3) with the same channel names.",
+    "`compression`: the file is written once with each of these values for",
+    "set_compression, and every one of them must give the same golden answers.",
     "Regenerate the golden file with: UPDATE_GOLDEN=1 cargo test --test api_contract"
   ],
+  "compression": [false, true],
   "read_cases": [
     { "name": "Speed" },
     { "name": "Speed", "group": "Engine", "start_time": 1.0, "end_time": 2.0 },

@@ -8,6 +8,7 @@ These tests verify that:
 3. Values round-trip accurately across both libraries
 4. Conversions (value-to-text) are interoperable
 5. Data block splitting (##DL) is handled correctly
+6. asammdf reads a file that mf4-rs is still writing, and one of a killed process
 
 Prerequisites:
     pip install asammdf pandas numpy
@@ -19,7 +20,10 @@ Usage:
 This script exits with code 0 on success, non-zero on failure.
 """
 
+import contextlib
+import faulthandler
 import os
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -641,12 +645,161 @@ def test_performance_read():
         cleanup(path)
 
 
+@contextlib.contextmanager
+def time_limit(seconds):
+    """End the whole test run if the block takes longer: asammdf can hang in
+    a file with a cyclic or repeated block list."""
+    faulthandler.dump_traceback_later(seconds, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def start_recording(path, compression):
+    """A writer with an open group of numbers and text."""
+    w = mf4_rs.MdfWriter(path)
+    w.init_mdf_file()
+    w.set_compression(compression)
+    g = w.add_channel_group("Live")
+    w.add_time_channel(g, "Time")
+    w.add_float_channel(g, "Value")
+    w.add_int_channel(g, "Count")
+    w.add_string_channel(g, "Text")
+    w.start_data_block(g)
+    return w, g
+
+
+def record(i):
+    return [i * 0.5, i * 1.25, i, f"text {i}" * (i % 4)]
+
+
+def write_recording(w, g, first, end):
+    for i in range(first, end):
+        w.write_record(g, record(i))
+
+
+def asammdf_count(path, what):
+    """How many records asammdf reads from ``path``, after checking all values."""
+    with time_limit(120), AsamMDF(path) as m:
+        n = len(m.get("Count").samples)
+        i = np.arange(n)
+        for name, expected in (("Value", i * 1.25), ("Count", i)):
+            signal = m.get(name)
+            np.testing.assert_array_equal(signal.samples, expected, err_msg=f"{what}: {name}")
+            np.testing.assert_array_equal(signal.timestamps, i * 0.5, err_msg=f"{what}: time of {name}")
+        texts = [s.rstrip(b"\0").decode() for s in m.get("Text").samples.tolist()]
+        assert texts == [record(k)[3] for k in range(n)], f"{what}: Text"
+    return n
+
+
+def test_asammdf_reads_file_being_written():
+    """After flush() asammdf reads the untouched file of a live writer."""
+    for compression in (False, True):
+        path, what = tmp("live"), f"live, compression={compression}"
+        try:
+            w, g = start_recording(path, compression)
+            done = 0
+            for end in (1, 700, 5_000, 5_001):
+                write_recording(w, g, done, end)
+                w.flush()
+                done = end
+                with open(path, "rb") as f:
+                    before = f.read()
+                assert before.startswith(b"UnFinMF "), what
+                assert asammdf_count(path, what) == done, what
+                with open(path, "rb") as f:
+                    assert f.read() == before, f"{what}: asammdf changed the file"
+                try:
+                    mf4_rs.Mdf.from_file(path)
+                except mf4_rs.MdfException:
+                    pass
+                else:
+                    raise AssertionError(f"{what}: Mdf opened an unfinalized file")
+            write_recording(w, g, done, 6_000)
+            w.finalize()
+            assert asammdf_count(path, what) == 6_000, what
+        finally:
+            cleanup(path)
+
+
+# Several 4 MB blocks, of which only the first records are flushed. The numbers
+# at the end are less than a block, but more than the writer keeps in memory.
+KILLED_FLUSHED, KILLED_WRITTEN, KILLED_NUMBERS = 1_000, 300_000, 200_000
+
+
+def record_until_killed(path, compression):
+    """What the process of the next test runs."""
+    w, g = start_recording(path, compression)
+    numbers = w.add_channel_group("Numbers")
+    w.add_time_channel(numbers, "Time")
+    w.add_int_channel(numbers, "Ramp")
+    w.start_data_block(numbers)
+    write_recording(w, g, 0, KILLED_FLUSHED)
+    w.flush()
+    write_recording(w, g, KILLED_FLUSHED, KILLED_WRITTEN)
+    ramp = np.arange(KILLED_NUMBERS, dtype=np.uint64)
+    w.write_columns(numbers, [ramp * 0.5, ramp])
+    print("written", flush=True)
+    sys.stdin.read()
+
+
+def asammdf_ramp_count(path, what):
+    with time_limit(120), AsamMDF(path) as m:
+        ramp = m.get("Ramp")
+        n = len(ramp.samples)
+        np.testing.assert_array_equal(ramp.samples, np.arange(n), err_msg=what)
+        np.testing.assert_array_equal(ramp.timestamps, np.arange(n) * 0.5, err_msg=what)
+    return n
+
+
+def test_file_of_killed_process():
+    """asammdf reads what a killed process published; repair_file adds the rest."""
+    for compression in (False, True):
+        path, repaired, what = tmp("killed"), tmp("repaired"), f"killed, compression={compression}"
+        try:
+            child = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--record", path, str(int(compression))],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            with child, time_limit(120):
+                try:
+                    assert child.stdout.readline().strip() == b"written", what
+                finally:
+                    child.kill()  # SIGKILL: no destructor runs
+            readable = asammdf_count(path, what)
+            assert KILLED_FLUSHED <= readable <= KILLED_WRITTEN, f"{what}: {readable} records"
+            readable += asammdf_ramp_count(path, what)
+
+            with time_limit(120):
+                report = mf4_rs.repair_file(path, repaired)
+            assert report.recovered_records == report.records - readable, f"{what}: {report}, {readable} readable"
+            assert report.lost_channels == [], f"{what}: {report}"
+            live = asammdf_count(repaired, f"{what}, repaired")
+            ramp = asammdf_ramp_count(repaired, f"{what}, repaired")
+            assert live + ramp == report.records, f"{what}: {live} + {ramp}, {report}"
+            if not compression:  # Compressed records wait in memory for a full block.
+                assert report.recovered_records > 0, f"{what}: {report}"
+            for reader in (mf4_rs.Mdf.from_file(repaired), mf4_rs.MdfIndex.from_file(repaired)):
+                assert reader.group("Live").record_count == live, what
+                np.testing.assert_array_equal(reader.values("Count"), np.arange(live))
+                assert list(reader.read("Text").values) == [record(i)[3] for i in range(live)], what
+                np.testing.assert_array_equal(reader.values("Ramp"), np.arange(ramp))
+            print(f"    (compression={compression}: {readable} readable, {report})")
+        finally:
+            cleanup(path, repaired)
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--record"]:
+        record_until_killed(sys.argv[2], sys.argv[3] == "1")
+        sys.exit(0)
+
     print("mf4-rs <-> asammdf cross-compatibility tests\n")
 
     tests = [
@@ -664,6 +817,8 @@ if __name__ == "__main__":
         ("linear conversion cross-read", test_linear_conversion_cross_read),
         ("units and comments readable", test_units_and_comments_readable),
         ("cut preserves asammdf VLSD strings", test_cut_asammdf_vlsd_string),
+        ("file being written read by asammdf", test_asammdf_reads_file_being_written),
+        ("file of a killed process", test_file_of_killed_process),
         ("performance: write", test_performance_write),
         ("performance: read", test_performance_read),
     ]

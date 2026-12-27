@@ -71,7 +71,8 @@ def test_class_members():
 
 
 def test_type_fields():
-    for name in ("Signal", "GroupInfo", "ChannelInfo", "AttachmentInfo", "SourceInfo", "ColumnReport"):
+    for name in ("Signal", "GroupInfo", "ChannelInfo", "AttachmentInfo", "SourceInfo", "ColumnReport",
+                 "RepairReport"):
         spec = CONTRACT["types"][name]
         expected = set(spec["fields"]) | set(spec["methods"][LANG])
         assert public(getattr(mf4_rs, name)) == expected, name
@@ -307,10 +308,11 @@ with open(os.path.join(ROOT, "tests", "contract", "golden.json")) as f:
     GOLDEN = json.load(f)
 
 
-def build_scenario_file(path):
+def build_scenario_file(path, compression=False):
     w = mf4_rs.MdfWriter(path)
     w.init_mdf_file()
     w.set_start_time(1_700_000_000_123_456_789)
+    w.set_compression(compression)
     w.add_attachment("notes.txt", b"mf4-rs attachment", "text/plain", "plain text")
 
     g = w.add_channel_group("Engine")
@@ -478,13 +480,19 @@ def first_difference(actual, expected, path="$"):
 
 
 def test_golden_dump_matches():
+    golden = canonical(GOLDEN)
     with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "scenario.mf4")
-        build_scenario_file(path)
-        golden = canonical(GOLDEN)
-        for label, reader in (("Mdf", mf4_rs.Mdf.from_file(path)), ("MdfIndex", mf4_rs.MdfIndex.from_file(path))):
-            difference = first_difference(dump(reader), golden)
-            assert difference is None, f"{label} differs from tests/contract/golden.json at {difference}"
+        for compression in SCENARIO["compression"]:
+            path = os.path.join(tmp, f"scenario_{compression}.mf4")
+            build_scenario_file(path, compression)
+            with open(path, "rb") as f:
+                assert (b"##DZ" in f.read()) == compression
+            for reader in (mf4_rs.Mdf.from_file(path), mf4_rs.MdfIndex.from_file(path)):
+                difference = first_difference(dump(reader), golden)
+                assert difference is None, (
+                    f"{type(reader).__name__} (compression={compression}) differs from "
+                    f"tests/contract/golden.json at {difference}"
+                )
 
 
 def test_golden_reads_match_without_cycle_counts():

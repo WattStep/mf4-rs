@@ -110,6 +110,82 @@ def test_other_threads_run_during_long_calls(folder: str) -> None:
         thread.join()
 
 
+def test_flush_and_interval(folder: str) -> None:
+    path, copy = os.path.join(folder, "live.mf4"), os.path.join(folder, "copy.mf4")
+
+    def listed() -> int:
+        """The records a reader of the unfinalized file finds."""
+        report = mf4_rs.repair_file(path, copy)
+        assert kept(copy) == list(range(report.records))
+        return report.records - report.recovered_records
+
+    w = mf4_rs.MdfWriter(path)
+    w.init_mdf_file()
+    g = w.add_channel_group("G")
+    w.add_time_channel(g, "T")
+    w.add_int_channel(g, "K")
+    w.start_data_block(g)
+    n = 0
+    w.flush()
+    assert listed() == 0
+
+    def write_one() -> None:
+        nonlocal n
+        w.write_record(g, [float(n), n])
+        n += 1
+
+    for flush in (w.flush, lambda: w.flush(True), lambda: w.flush(sync=True)):
+        write_one()
+        assert listed() == n - 1
+        flush()
+        assert listed() == n
+    # An interval of 0 flushes at every write, None turns it off.
+    w.set_flush_interval(0)
+    write_one()
+    assert listed() == n
+    w.set_flush_interval(0.0, sync=True)
+    w.write_columns(g, [np.arange(n, n + 5.0), np.arange(n, n + 5, dtype=np.uint64)])
+    n += 5
+    assert listed() == n
+    w.set_flush_interval(None)
+    write_one()
+    assert listed() == n - 1
+    # The time counts from this call; the write that finds it over flushes.
+    w.set_flush_interval(0.05)
+    time.sleep(0.1)
+    write_one()
+    assert listed() == n
+    for seconds in (-1.0, float("nan"), float("inf")):
+        try:
+            w.set_flush_interval(seconds)
+        except mf4_rs.MdfException:
+            pass
+        else:
+            raise AssertionError(f"accepted an interval of {seconds}")
+    w.finalize()
+    assert len(kept(path)) == n
+    for call in (w.flush, lambda: w.set_flush_interval(1.0), lambda: w.set_compression(True)):
+        try:
+            call()
+        except mf4_rs.MdfException as e:
+            assert "finalized" in str(e)
+        else:
+            raise AssertionError("a finalized writer accepted a call")
+
+
+def test_repair_report(folder: str) -> None:
+    path = os.path.join(folder, "report.mf4")
+    write(path, np.arange(3.0))
+    report = mf4_rs.repair_file(path, path)
+    assert repr(report) == "RepairReport(records=3, recovered_records=0, dropped_bytes=0, lost_channels=[])"
+    try:
+        report.records = 1
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("RepairReport is not read-only")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as folder:
         for name, test in list(globals().items()):

@@ -17,11 +17,13 @@ __all__ = [
     "Mdf",
     "MdfIndex",
     "MdfWriter",
+    "RepairReport",
     "Signal",
     "SourceInfo",
     "cut_mdf_by_time",
     "cut_mdf_by_utc",
     "merge_files",
+    "repair_file",
     "to_column_oriented",
 ]
 
@@ -765,6 +767,11 @@ class MdfWriter:
     :py:meth:`write_record` / :py:meth:`write_columns` →
     :py:meth:`finish_data_block` → :py:meth:`finalize`.
     
+    The file is marked as unfinalized until :py:meth:`finalize`: ``Mdf`` and
+    ``MdfIndex`` refuse it, while programs such as asammdf read the records up
+    to the last :py:meth:`flush` or full block (4 MB of a group's records).
+    :func:`repair_file` finishes the file of a recording that crashed.
+    
     Use a writer only in the thread that created it: a call from another one
     raises ``pyo3_runtime.PanicException``, which ``except Exception`` does not
     catch.
@@ -883,10 +890,38 @@ class MdfWriter:
         compress : Optional[bool]
             Store the data zlib-compressed (default ``False``).
         """
+    def set_compression(self, enabled: builtins.bool) -> None:
+        r"""
+        Compress the records and the text while writing (``##DZ`` blocks). Off by
+        default. Call before the first :py:meth:`start_data_block`.
+        
+        Full blocks are compressed on other threads, so an error of writing a
+        record may only be raised by a later call.
+        """
+    def set_flush_interval(self, seconds: typing.Optional[builtins.float], sync: builtins.bool = False) -> None:
+        r"""
+        Also :py:meth:`flush` whenever a write finds that ``seconds`` have
+        passed since the last flush.
+        
+        There is no timer: the last records before a pause wait for the next
+        write or :py:meth:`flush`.
+        
+        Parameters
+        ----------
+        seconds : Optional[float]
+            ``0`` flushes at every write; ``None`` (the initial state) turns
+            this off.
+        sync : bool
+            As in :py:meth:`flush`.
+        """
     def start_data_block(self, group_id: builtins.str) -> None:
         r"""
         Open the data block of a channel group. Call after all of the group's
         channels and conversions are added.
+        
+        Several groups may be open and written in turn; write batches then,
+        because each switch starts a new block in the file. A group that already
+        has records cannot be started again.
         """
     def write_record(self, group_id: builtins.str, values: typing.Sequence[typing.Any]) -> None:
         r"""
@@ -899,6 +934,21 @@ class MdfWriter:
         path). Arrays must be 1-D, equally long and of dtype
         ``float64``, ``float32``, ``uint64`` or ``int64`` matching the channel.
         """
+    def flush(self, sync: builtins.bool = False) -> None:
+        r"""
+        Write out everything and make every record so far readable for programs
+        that open unfinalized files, such as asammdf. After a crash,
+        :func:`repair_file` recovers at least these records.
+        
+        With text channels or compression each flush starts new blocks, so
+        flushing often makes the file larger.
+        
+        Parameters
+        ----------
+        sync : bool
+            Also force the data onto the physical disk, against a power cut.
+            Much slower.
+        """
     def finish_data_block(self, group_id: builtins.str) -> None:
         r"""
         Close a channel group's data block. Call once per group after all
@@ -906,8 +956,41 @@ class MdfWriter:
         """
     def finalize(self) -> None:
         r"""
-        Flush and close the file. The writer cannot be used afterwards.
+        Finish the groups that are still open, mark the file as finished and
+        close it. The writer cannot be used afterwards.
+        
+        Without this call the file stays marked as unfinalized; see
+        :func:`repair_file`.
         """
+
+@typing.final
+class RepairReport:
+    r"""
+    What :func:`repair_file` found.
+    
+    Attributes
+    ----------
+    records : int
+        Records in the output, of all groups together.
+    recovered_records : int
+        Those of them that the input did not list.
+    dropped_bytes : int
+        Bytes that could not be used: an incomplete record or block, zeros at
+        the end, blocks of which the group is not known, or records whose text
+        is not in the file.
+    lost_channels : list[str]
+        Names of the text and byte channels whose values were never written.
+        They read as invalid.
+    """
+    @property
+    def records(self) -> builtins.int: ...
+    @property
+    def recovered_records(self) -> builtins.int: ...
+    @property
+    def dropped_bytes(self) -> builtins.int: ...
+    @property
+    def lost_channels(self) -> builtins.list[builtins.str]: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Signal:
@@ -1067,6 +1150,41 @@ def merge_files(output: builtins.str, first: builtins.str, second: builtins.str)
     first, second : str
         Source file paths. Must be MDF 4.10+ files; compressed ones are
         read too.
+    """
+
+def repair_file(input: builtins.str, output: builtins.str) -> RepairReport:
+    r"""
+    Finish the file of a recording that crashed or was never finalized.
+    
+    Lists every whole record that is in the file, also those after the last
+    :py:meth:`MdfWriter.flush`, corrects lengths and record counts, and marks
+    the file as finished. A finished, intact file is copied unchanged.
+    
+    Files of other recorders are repaired when only record counts, the length
+    of the last block or the end of the block list are missing, and refused
+    otherwise. No program may still be writing to the input. The GIL is
+    released during the repair.
+    
+    Parameters
+    ----------
+    input : str
+        Path to the damaged MF4 file.
+    output : str
+        Destination path for the repaired file. May be the input itself.
+    
+    Returns
+    -------
+    RepairReport
+    
+    Raises
+    ------
+    MdfException
+        On I/O errors, and for a file that cannot be repaired.
+    
+    Example
+    -------
+    >>> report = mf4_rs.repair_file("crashed.mf4", "repaired.mf4")
+    >>> print(report.records, report.recovered_records)
     """
 
 def to_column_oriented(input_path: builtins.str, output_path: builtins.str, block_size: typing.Optional[builtins.int] = None, memory_budget: typing.Optional[builtins.int] = None, share_identical_time: typing.Optional[builtins.bool] = None, read_chunk_size: typing.Optional[builtins.int] = None) -> ColumnReport:

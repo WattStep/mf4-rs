@@ -13,13 +13,16 @@ string channel and a second group at another rate. Then:
 * ``cut_mdf_by_time``, ``merge_files`` and ``to_column_oriented`` accept the
   compressed input: asammdf reads the cut and merged outputs exactly like
   those made from the uncompressed file (and the cut like its own cut), and
-  the column file reads like the source.
+  the column file reads like the source;
+* files that ``MdfWriter`` compressed while writing read in asammdf and in
+  mf4-rs like their uncompressed twins.
 
 Exits 0 (skip) if mf4_rs, asammdf or numpy are not importable.
 """
 
 from __future__ import annotations
 
+import faulthandler
 import functools
 import http.server
 import os
@@ -244,7 +247,69 @@ def test_tools(tmp: str, c: Checker) -> None:
         same_as_asammdf("[cut vs asammdf cut]", f"{zipped}.cut.mf4", expected, c, ["Sin", "Scaled", "Label"])
 
 
+def write_with_mf4rs(path: str, compression: bool) -> None:
+    """The channels of ``build``, in several blocks, the groups in turn."""
+    w = mf4_rs.MdfWriter(path)
+    w.init_mdf_file()
+    w.set_compression(compression)
+    fast = w.add_channel_group("Fast")
+    w.add_time_channel(fast, "Time")
+    w.add_float_channel(fast, "Sin")
+    w.add_int_channel(fast, "Cnt")
+    w.add_linear_conversion(w.add_sint_channel(fast, "Scaled"), -3.0, 0.25)
+    w.add_string_channel(fast, "Label")
+    slow = w.add_channel_group("Slow")
+    w.add_time_channel(slow, "Time")
+    w.add_float_channel(slow, "Slow")
+    # Numbers only: the bulk path.
+    bulk = w.add_channel_group("Bulk")
+    w.add_time_channel(bulk, "Time")
+    w.add_int_channel(bulk, "Ramp")
+    for group in (fast, slow, bulk):
+        w.start_data_block(group)
+    for first in range(0, N, 40_000):
+        for i in range(first, first + 40_000):
+            t = i * 0.001
+            w.write_record(fast, [t, float(np.sin(t * 3.0)), i % 200, i - 5000, f"label-{i % 97}" * (1 + i % 3)])
+        for i in range(first, first + 40_000, 5):
+            w.write_record(slow, [i * 0.001, float(np.cos(i * 0.001))])
+        k = np.arange(first * 10, (first + 40_000) * 10)
+        w.write_columns(bulk, [k * 0.001, k.astype(np.uint64)])
+    w.finalize()
+
+
+def test_writer(tmp: str, url_base: str, c: Checker) -> None:
+    plain, zipped = os.path.join(tmp, "own_plain.mf4"), os.path.join(tmp, "own_zipped.mf4")
+    write_with_mf4rs(plain, False)
+    write_with_mf4rs(zipped, True)
+    c.true("[writer] compressed file is smaller", os.path.getsize(zipped) < os.path.getsize(plain) / 2)
+    kinds = [{b.block_type for b in mf4_rs.FileLayout.from_file(p).blocks} for p in (plain, zipped)]
+    c.true("[writer] ##DZ blocks", "##DZ" not in kinds[0] and {"##DZ", "##HL"} <= kinds[1])
+    with MDF(plain) as expected:
+        same_as_asammdf("[writer]", zipped, expected, c, [*CHANNELS, "Ramp"])
+        values, _ = asam_signal(expected, "Ramp")
+        c.true("[writer] Ramp", same_values(values, np.arange(10 * N)))
+        check_reader("[writer] Mdf", mf4_rs.Mdf.from_file(zipped), expected, c)
+        check_reader("[writer] MdfIndex", mf4_rs.MdfIndex.from_file(zipped), expected, c)
+        url = f"{url_base}/{os.path.basename(zipped)}"
+        check_reader("[writer] MdfIndex.from_url", mf4_rs.MdfIndex.from_url(url), expected, c)
+
+    w = mf4_rs.MdfWriter(os.path.join(tmp, "late.mf4"))
+    w.init_mdf_file()
+    g = w.add_channel_group()
+    w.add_time_channel(g, "Time")
+    w.start_data_block(g)
+    try:
+        w.set_compression(True)
+    except mf4_rs.MdfException as e:
+        c.true("[writer] message of the refusal", "before the first start_data_block" in str(e))
+    else:
+        c.true("[writer] set_compression refused after start_data_block", False)
+
+
 def main() -> int:
+    # A hang in either library ends the run.
+    faulthandler.dump_traceback_later(900, exit=True)
     c = Checker()
     with tempfile.TemporaryDirectory() as tmp:
         handler = functools.partial(RangeHandler, directory=tmp)
@@ -253,6 +318,7 @@ def main() -> int:
             url_base = f"http://127.0.0.1:{srv.server_address[1]}"
             test_readers(tmp, url_base, c)
             test_tools(tmp, c)
+            test_writer(tmp, url_base, c)
             srv.shutdown()
     print(f"{c.checks} checks, {c.failures} failure(s)")
     return 1 if c.failures else 0

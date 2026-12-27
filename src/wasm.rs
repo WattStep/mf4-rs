@@ -1224,6 +1224,13 @@ impl WasmMdfWriter {
             .map_err(err_to_js)
     }
 
+    /// Compress the records and the text while writing. Off by default; call
+    /// before the first `startDataBlock`.
+    #[wasm_bindgen(js_name = setCompression)]
+    pub fn set_compression(&mut self, enabled: bool) -> Result<(), JsError> {
+        self.writer_mut()?.set_compression(enabled).map_err(err_to_js)
+    }
+
     /// Open the data block of a channel group.
     #[wasm_bindgen(js_name = startDataBlock)]
     pub fn start_data_block(&mut self, group_id: &str) -> Result<(), JsError> {

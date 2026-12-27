@@ -53,9 +53,12 @@ duplicate channel names.
 - `mf4_rs.MdfWriter(path)` — writer: `init_mdf_file()`, `add_channel_group()`,
   `add_time_channel()` / `add_float_channel()` / `add_int_channel()` / …,
   `add_linear_conversion()`, `add_attachment()`, `start_data_block()`, `write_record()` /
-  `write_columns()`, `finish_data_block()`, `finalize()`.
+  `write_columns()`, `finish_data_block()`, `finalize()`. `set_compression(True)`
+  compresses while writing; `flush()` / `set_flush_interval(seconds)` make the
+  records so far readable and safe against a crash.
 - File tools: `to_column_oriented`, `cut_mdf_by_time`, `cut_mdf_by_utc`,
-  `merge_files`, `FileLayout`.
+  `merge_files`, `repair_file` (for a recording that was never finalized),
+  `FileLayout`.
 
 A `Signal` has `name`, `unit`, `timestamps` and `values` (numpy arrays);
 `signal.to_series()` gives a `pandas.Series` with a `DatetimeIndex` built from

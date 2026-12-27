@@ -305,6 +305,7 @@ type ManyCase = { names: string[]; group?: string | number } & Record<string, Js
 
 const contractDir = join(__dirname, "..", "..", "..", "tests", "contract");
 const scenario = JSON.parse(readFileSync(join(contractDir, "scenario.json"), "utf8")) as {
+  compression: boolean[];
   read_cases: Case[];
   read_many_cases: ManyCase[];
   channel_cases: Case[];
@@ -316,10 +317,11 @@ const scenario = JSON.parse(readFileSync(join(contractDir, "scenario.json"), "ut
 };
 const golden = JSON.parse(readFileSync(join(contractDir, "golden.json"), "utf8")) as Json;
 
-function buildScenarioFile(): Uint8Array {
+function buildScenarioFile(compression = false): Uint8Array {
   const w = new MdfWriter();
   w.initMdfFile();
   w.setStartTime(1_700_000_000_123_456_789n);
+  w.setCompression(compression);
   w.addAttachment("notes.txt", new TextEncoder().encode("mf4-rs attachment"), {
     mimeType: "text/plain",
     comment: "plain text",
@@ -490,13 +492,17 @@ async function dump(reader: AnyReader): Promise<Json> {
 }
 
 test("golden dump matches the other languages", async () => {
-  const bytes = buildScenarioFile();
-  const mdf = Mdf.fromBytes(bytes);
-  const index = MdfIndex.fromBytes(bytes);
-  const lazy = await MdfIndex.fromRangeSource(new BytesRangeSource(bytes));
-  for (const [label, reader] of Object.entries({ Mdf: mdf, MdfIndex: index, "MdfIndex (lazy)": lazy })) {
-    assert.deepEqual(await dump(reader), golden, `${label} differs from tests/contract/golden.json`);
-    reader.dispose();
+  for (const compression of scenario.compression) {
+    const bytes = buildScenarioFile(compression);
+    assert.equal(Buffer.from(bytes).includes("##DZ"), compression);
+    const mdf = Mdf.fromBytes(bytes);
+    const index = MdfIndex.fromBytes(bytes);
+    const lazy = await MdfIndex.fromRangeSource(new BytesRangeSource(bytes));
+    for (const [label, reader] of Object.entries({ Mdf: mdf, MdfIndex: index, "MdfIndex (lazy)": lazy })) {
+      const what = `${label} (compression ${compression})`;
+      assert.deepEqual(await dump(reader), golden, `${what} differs from tests/contract/golden.json`);
+      reader.dispose();
+    }
   }
 });
 
