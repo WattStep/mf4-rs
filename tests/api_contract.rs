@@ -119,6 +119,7 @@ fn class_methods_match_the_contract() {
         "src/writer/mdf_writer/init.rs",
         "src/writer/mdf_writer/data.rs",
         "src/writer/mdf_writer/io.rs",
+        "src/writer/mdf_writer/publish.rs",
         "src/writer/mdf_writer/vlsd.rs",
         "src/writer/mdf_writer/simple.rs",
     ];

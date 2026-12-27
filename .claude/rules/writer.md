@@ -5,7 +5,7 @@ paths:
 
 # Writer (`src/writer/mdf_writer/`)
 
-- Split into `init.rs` (structure creation and linking), `data.rs` (record encoding and DT block management), `io.rs` (low-level file I/O, alignment, link patching), `vlsd.rs` and `simple.rs`
+- Split into `init.rs` (structure creation and linking), `data.rs` (record encoding and DT block management), `publish.rs` (making records readable while writing, `flush`, the interval), `io.rs` (low-level file I/O, alignment, link patching), `vlsd.rs` and `simple.rs`
 - Guarantees: little-endian encoding, 8-byte alignment, zero-padding
 - `simple.rs` holds the **contract writer API** (name-based, shared by all three languages): `set_start_time(ns)`, `add_channel_group(name)`, `add_channel(group, name, DataType)`, `add_time_channel` / `add_float_channel` / `add_float32_channel` / `add_int_channel` / `add_sint_channel` / `add_string_channel`, `add_linear_conversion(channel, offset, factor)`, `add_value_to_text_conversion(channel, mapping, default)`, `start_data_block(group)`. Channel linking is tracked by the writer itself (`cg_channel_ids`), so the bindings keep no ID maps.
 - Underneath: the closure-based building blocks `add_channel_group_with(prev, |cg| …)`, `add_channel_with(cg, prev, |ch| …)`, `set_start_time_with(…)`, `write_linear_conversion` / `write_value_to_text_conversion`, `start_data_block_with(dg, cg, record_id_len, channels)` / `start_data_block_for_cg(cg, record_id_len)`
@@ -13,18 +13,30 @@ paths:
 - `new_mmap` and every other memory map go through `src/mapping.rs`, the only file that may use `unsafe` (`unsafe_code = "deny"` in `Cargo.toml`)
 - Maintains `block_positions: HashMap<String, u64>` for patching links after blocks are written; `write_block_with_id()` records positions in it. A forgotten link patch produces a broken file
 - Auto-splits data blocks when they exceed `MAX_DT_BLOCK_SIZE` (4MB), creating `DataListBlock` chains
-- Supports two I/O backends: `PatchWriter` (`io.rs`; default, 1 MB buffer; patches bytes still in the buffer there, because a `BufWriter` flushes on every seek) and `MmapMut` (via `new_mmap`)
+- Three I/O backends behind the private `Backend` trait (`io.rs`): `PatchWriter` (default, 1 MB buffer; patches bytes still in the buffer there, because a `BufWriter` flushes on every seek), `MmapWriter` (`new_mmap`) and `StreamWriter` (`new_from_writer`)
 - `ChannelEncoder` enum provides fast per-channel encoding without dynamic dispatch per value
 - Block ids come from `next_id(prefix)`, a counter per prefix; never count `block_positions`
 - All record writes go through `write_one` / `write_batch` / `write_columns` / `write_raw_records` and start new blocks with `OpenDataBlock::room` + `split_dt_block`
 - `write_record_u64()` / `write_records_u64()` provide optimized paths for all-unsigned-integer groups
 - `update_block_link(source_id, link_offset, target_id)` patches links using logical IDs
 - Several groups may have an open data block. Records always go to the end of the file, so a group whose current `##DT` is no longer last (`room_at`) continues in a new one, listed by offset when the blocks differ in length. Alternating per record costs a block per record; write in batches
-- `finalize()` finishes the data blocks (and signal data) that are still open, in the order they were started, then flushes. A writer that is dropped without it leaves their record counts at 0
+- `finalize()` finishes the data blocks (and signal data) that are still open, in the order they were started, then flushes. A writer that is dropped without it leaves what was published last. A group whose `finish_data_block` failed moves to `unfinished_dts`; `finalize` tries it again, so that it cannot call an incomplete file complete
 - `started_groups` holds the record size of every group with records, open or finished: such a group cannot be started again (the first block would be unlinked) and takes no channel behind those bytes. A group finished without records can still be started again
 - Count records only after their bytes are written: after an I/O error (`new_mmap` full, disk full) the records before it must stay readable
 - Ids are checked per kind (`check_group_id`, `check_channel_id`): a wrong one would patch another block
 - `OpenDataBlock` tracks all state for an in-progress data block including DT fragment positions for later DL creation
+
+## While writing (`publish.rs`)
+
+A reader, or a crash, may come at any instant: nothing in the file may refer to bytes that are not in it.
+
+- `publish` writes the missing `##DL` blocks, flushes, then patches lengths, links and `cg_cycle_count` in that order, and flushes again. It runs when a full block is split, when a split finds 4 MB written since the last time (alternating groups never fill a block), and in `flush`
+- `patch` (`update_link`, `update_block_*`) empties the buffer first when the patched bytes are already in the file. `patch_unlinked` does not: only for blocks nothing in the file links yet. With `patch` there, alternating groups would cost a file write per record
+- The live block list is a chain of small `##DL` blocks with explicit offsets. A block started by a publishing split is listed before its header is written, so flushing one group appends no blocks. A block started because another group wrote is listed later, together with others. `Published` tracks what is listed and what is reachable; the length of a reachable block changes only in `publish`. `finish_data_block` replaces the chain by one list and leaves it as unused bytes
+- `live` is off for `from_file` (cut, merge): their output has no such blocks
+- The file is `UnFinMF ` with flag bit 0 only until the last patch of `finalize`. Never set bits 2 and 4: asammdf does not return from rebuilding a list that is already a chain
+- A new write path must end with `flush_if_due`. `Instant` panics on `wasm32-unknown-unknown`, so the timer is not compiled there
+- `split_dt_block` runs between encoding a record and writing it: what publishing writes must not include that record
 
 ## Building blocks
 

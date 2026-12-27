@@ -59,15 +59,22 @@ impl MdfWriter {
     /// Must be called after the parent DT block has been finalized so the
     /// emitted ##SD blocks land cleanly after the DT block in the file.
     pub fn finish_signal_data_block(&mut self, cn_id: &str) -> Result<(), MdfError> {
-        let buffer = self
+        let (key, buffer) = self
             .sd_buffers
-            .remove(cn_id)
+            .remove_entry(cn_id)
             .ok_or_else(|| MdfError::InvalidArgument("no open signal data block for this channel".into()))?;
         let cn_pos = self
             .get_block_position(cn_id)
-            .ok_or_else(|| MdfError::InvalidArgument(format!("Channel block '{}' not found", cn_id)))?;
-        let position = self.write_signal_stream(&buffer)?;
-        self.update_link(cn_pos + CN_DATA_LINK, position)
+            .ok_or_else(|| MdfError::InvalidArgument(format!("Channel block '{}' not found", cn_id)));
+        let result = cn_pos.and_then(|cn_pos| {
+            let position = self.write_signal_stream(&buffer)?;
+            self.update_link(cn_pos + CN_DATA_LINK, position)
+        });
+        if result.is_err() {
+            // Still open, so that `finalize` does not call the file complete.
+            self.sd_buffers.insert(key, buffer);
+        }
+        result
     }
 
     /// Write `buffer`, a sequence of `[u32 length][payload]` entries, as one

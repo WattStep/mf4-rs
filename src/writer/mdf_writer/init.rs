@@ -7,7 +7,7 @@ use crate::blocks::conversion::{ConversionBlock, ConversionType};
 use crate::blocks::data_group_block::DataGroupBlock;
 use crate::blocks::file_history_block::{FileHistoryBlock, file_history_comment, now_ns};
 use crate::blocks::header_block::HeaderBlock;
-use crate::blocks::identification_block::IdentificationBlock;
+use crate::blocks::identification_block::{IdentificationBlock, UNFINALIZED_CYCLE_COUNTERS, UNFINALIZED_ID};
 use crate::blocks::metadata_block::MetadataBlock;
 use crate::blocks::text_block::TextBlock;
 
@@ -34,6 +34,9 @@ enum Layout {
 impl MdfWriter {
     /// Initializes a new MDF 4.1 file with identification and header blocks.
     ///
+    /// The file is marked as unfinalized until [`finalize`](Self::finalize)
+    /// has succeeded.
+    ///
     /// The header's absolute start time (`HD.abs_time`) is set to the current
     /// system time in nanoseconds since the Unix epoch. Use
     /// [`MdfWriter::set_start_time`] afterwards to overwrite it with a
@@ -56,7 +59,14 @@ impl MdfWriter {
                 "init_mdf_file must be the first call, and called only once".into(),
             ));
         }
-        let id_block = IdentificationBlock::default();
+        // `finalize` replaces it. Lengths and block lists are always right, so
+        // only the counters are flagged; asammdf never returns from rebuilding
+        // a list that is already a chain (flag bits 2 and 4).
+        let id_block = IdentificationBlock {
+            file_identifier: UNFINALIZED_ID.into(),
+            standard_unfinalized_flags: UNFINALIZED_CYCLE_COUNTERS,
+            ..Default::default()
+        };
         let id_bytes = id_block.to_bytes()?;
         let id_pos = self.write_block_with_id(&id_bytes, "id_block")?;
 

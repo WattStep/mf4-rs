@@ -1,5 +1,6 @@
 // Low level file and block handling utilities for MdfWriter
 use super::*;
+use crate::blocks::identification_block::IdentificationBlock;
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
 
@@ -9,6 +10,33 @@ use memmap2::MmapMut;
 use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::ErrorKind;
+
+/// Where the file goes.
+pub(super) trait Backend {
+    /// Write `bytes` at `position`. After an error the same bytes can be
+    /// written again, or others elsewhere.
+    fn write_at(&mut self, position: u64, bytes: &[u8]) -> std::io::Result<()>;
+
+    /// Write out what is buffered, so that others see it.
+    fn flush(&mut self) -> std::io::Result<()>;
+
+    /// Before a change at `position`: write out what is buffered if the change
+    /// would otherwise reach the file first.
+    fn settle(&mut self, _position: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// [`flush`](Self::flush), then force the file onto the physical disk
+    /// where that is possible.
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.flush()
+    }
+
+    /// The last call, once the file is complete.
+    fn close(&mut self) -> std::io::Result<()> {
+        self.flush()
+    }
+}
 
 /// A buffered file writer that changes bytes still in the buffer there.
 ///
@@ -118,6 +146,31 @@ impl Seek for PatchWriter {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Backend for PatchWriter {
+    fn write_at(&mut self, position: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.position = position;
+        self.write_all(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Write::flush(self)
+    }
+
+    fn settle(&mut self, position: u64) -> std::io::Result<()> {
+        if position < self.start {
+            self.flush_buffer()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.flush_buffer()?;
+        self.file.sync_data()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for PatchWriter {
     fn drop(&mut self) {
         // As `BufWriter`: errors are only seen by those who call `finalize`.
@@ -128,7 +181,6 @@ impl Drop for PatchWriter {
 #[cfg(not(target_arch = "wasm32"))]
 struct MmapWriter {
     mmap: MmapMut,
-    pos: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -143,39 +195,61 @@ impl MmapWriter {
             .open(path)?;
         file.set_len(size as u64)?;
         let mmap = crate::mapping::map_mut(&file)?;
-        Ok(MmapWriter { mmap, pos: 0 })
+        Ok(MmapWriter { mmap })
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Write for MmapWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let end = self.pos + buf.len();
-        if end > self.mmap.len() {
-            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "mmap overflow"));
-        }
-        self.mmap[self.pos..end].copy_from_slice(buf);
-        self.pos = end;
-        Ok(buf.len())
+impl Backend for MmapWriter {
+    fn write_at(&mut self, position: u64, bytes: &[u8]) -> std::io::Result<()> {
+        let target = usize::try_from(position)
+            .ok()
+            .and_then(|start| self.mmap.get_mut(start..start.checked_add(bytes.len())?))
+            .ok_or_else(|| std::io::Error::new(ErrorKind::WriteZero, "mmap overflow"))?;
+        target.copy_from_slice(bytes);
+        Ok(())
     }
+
+    /// The bytes are in the file as soon as they are written. Only keep them
+    /// from being seen after what is written next.
     fn flush(&mut self) -> std::io::Result<()> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn settle(&mut self, _position: u64) -> std::io::Result<()> {
+        self.flush()
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
         self.mmap.flush()
     }
+
+    fn close(&mut self) -> std::io::Result<()> {
+        self.sync()
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl Seek for MmapWriter {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let new_pos: i64 = match pos {
-            SeekFrom::Start(x) => x as i64,
-            SeekFrom::End(x) => self.mmap.len() as i64 + x,
-            SeekFrom::Current(x) => self.pos as i64 + x,
-        };
-        if new_pos < 0 || new_pos as usize > self.mmap.len() {
-            return Err(std::io::Error::other("invalid seek"));
+/// Any other writer.
+struct StreamWriter<W> {
+    inner: W,
+    /// The writer's own position. Unknown after an error, which can leave it
+    /// anywhere.
+    position: Option<u64>,
+}
+
+impl<W: Write + Seek> Backend for StreamWriter<W> {
+    fn write_at(&mut self, position: u64, bytes: &[u8]) -> std::io::Result<()> {
+        if self.position.take() != Some(position) {
+            self.inner.seek(SeekFrom::Start(position))?;
         }
-        self.pos = new_pos as usize;
-        Ok(self.pos as u64)
+        self.inner.write_all(bytes)?;
+        self.position = Some(position + bytes.len() as u64);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -185,12 +259,28 @@ impl MdfWriter {
     /// This is the only constructor available on `wasm32-unknown-unknown`.
     /// On native targets you can pass a `std::io::Cursor<Vec<u8>>` to produce
     /// an in-memory MDF file, or a `BufWriter<File>` for on-disk output.
+    ///
+    /// [`flush`](Self::flush) can only flush this writer, not force anything
+    /// onto a disk.
     pub fn new_from_writer(w: impl Write + Seek + 'static) -> Self {
+        Self::with_backend(StreamWriter {
+            inner: w,
+            position: Some(0),
+        })
+    }
+
+    fn with_backend(file: impl Backend + 'static) -> Self {
         MdfWriter {
-            file: Box::new(w),
+            file: Box::new(file),
             offset: 0,
+            live: true,
+            published_at: 0,
+            appended_lists: 0..0,
+            #[cfg(not(target_arch = "wasm32"))]
+            flush_timer: None,
             block_positions: HashMap::new(),
             open_dts: HashMap::new(),
+            unfinished_dts: HashMap::new(),
             sd_buffers: HashMap::new(),
             id_counters: HashMap::new(),
             attachment_count: 0,
@@ -220,13 +310,17 @@ impl MdfWriter {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_with_capacity(path: &str, capacity: usize) -> Result<Self, MdfError> {
         let file = File::create(path).map_err(|e| MdfError::at_path(e, "create", path))?;
-        Ok(Self::new_from_writer(PatchWriter::new(file, capacity)))
+        Ok(Self::with_backend(PatchWriter::new(file, capacity)))
     }
 
-    /// Creates a new MdfWriter that writes to an open, empty file.
+    /// Creates a new MdfWriter that writes to an open, empty file, whose
+    /// records only become readable with [`finalize`](Self::finalize).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_file(file: File) -> Self {
-        Self::new_from_writer(PatchWriter::new(file, 1_048_576))
+        MdfWriter {
+            live: false,
+            ..Self::with_backend(PatchWriter::new(file, 1_048_576))
+        }
     }
 
     /// Creates a new MdfWriter backed by a memory-mapped file of the given size.
@@ -242,7 +336,7 @@ impl MdfWriter {
     /// Not available on `wasm32-unknown-unknown`; use [`new_from_writer`](Self::new_from_writer) instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_mmap(path: &str, size: usize) -> Result<Self, MdfError> {
-        Ok(Self::new_from_writer(MmapWriter::new(path, size)?))
+        Ok(Self::with_backend(MmapWriter::new(path, size)?))
     }
 
     /// Writes a block to the file, aligning to 8 bytes and zero-padding as needed.
@@ -257,7 +351,7 @@ impl MdfWriter {
 
     /// Append `bytes` to the file as they are.
     pub(super) fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), MdfError> {
-        self.file.write_all(bytes)?;
+        self.file.write_at(self.offset, bytes)?;
         self.offset += bytes.len() as u64;
         Ok(())
     }
@@ -292,12 +386,20 @@ impl MdfWriter {
         self.patch(offset, &address.to_le_bytes())
     }
 
-    /// Overwrite bytes at `offset`, then continue at the end of the file.
+    /// Overwrite bytes at `offset`. They never reach the file before what was
+    /// written until now, which they may refer to.
     fn patch(&mut self, offset: u64, bytes: &[u8]) -> Result<(), MdfError> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(bytes)?;
-        self.file.seek(SeekFrom::Start(self.offset))?;
-        Ok(())
+        if self.live {
+            self.file.settle(offset)?;
+        }
+        Ok(self.file.write_at(offset, bytes)?)
+    }
+
+    /// [`patch`](Self::patch) in a block that nothing in the file links yet,
+    /// where the order does not matter. Unlike `patch` it never empties the
+    /// buffer, which would cost a file write per record when groups alternate.
+    pub(super) fn patch_unlinked(&mut self, offset: u64, value: u64) -> Result<(), MdfError> {
+        Ok(self.file.write_at(offset, &value.to_le_bytes())?)
     }
 
     fn patch_block(&mut self, block_id: &str, field_offset: u64, bytes: &[u8]) -> Result<(), MdfError> {
@@ -337,19 +439,25 @@ impl MdfWriter {
     }
 
     /// Finalizes the file: finishes the data blocks that are still open, as
-    /// [`finish_data_block`](Self::finish_data_block) does, and flushes
-    /// everything to disk.
+    /// [`finish_data_block`](Self::finish_data_block) does, and writes out
+    /// everything. Only then is the file marked as complete: after an error it
+    /// stays marked as unfinalized.
     pub fn finalize(mut self) -> Result<(), MdfError> {
         let finished = self.finish_open_blocks();
         self.file.flush()?;
-        finished
+        finished?;
+        if let Some(position) = self.get_block_position("id_block") {
+            // All at once, and the last bytes of the file to change.
+            self.patch(position, &IdentificationBlock::default().to_bytes()?)?;
+        }
+        Ok(self.file.close()?)
     }
 
     /// Finish what is still open, in the order it was started. An error does
     /// not keep the other blocks from being finished; the first is returned.
     fn finish_open_blocks(&mut self) -> Result<(), MdfError> {
         let mut result = Ok(());
-        let mut groups: Vec<(u64, String)> = (self.open_dts.iter())
+        let mut groups: Vec<(u64, String)> = (self.open_dts.iter().chain(&self.unfinished_dts))
             .map(|(id, dt)| (dt.dt_positions[0], id.clone()))
             .collect();
         groups.sort();

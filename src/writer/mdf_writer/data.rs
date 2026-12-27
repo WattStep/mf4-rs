@@ -1,9 +1,9 @@
 // Handling of DT blocks and record writing
 use super::*;
+use crate::blocks::channel_block::CN_DATA_LINK;
 use crate::blocks::common::{BlockHeader, DataType};
 use crate::blocks::data_list_block::DataListBlock;
 use crate::parsing::decoder::DecodedValue;
-use std::io::Write;
 
 /// Column data for use with [`MdfWriter::write_columns`].
 ///
@@ -243,6 +243,11 @@ const MAX_DT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 /// Bytes of a block header, which is all of a `##DT` block but its records.
 const HEADER_LEN: usize = 24;
 
+/// Offset of `dg_data` in a `##DG` block.
+pub(super) const DG_DATA_LINK: u64 = 40;
+/// Offset of `cg_cycle_count` in a `##CG` block.
+pub(super) const CG_CYCLE_COUNT: u64 = 80;
+
 impl OpenDataBlock {
     /// Records the current `##DT` block can still take. A block takes at least
     /// one, so a record larger than [`MAX_DT_BLOCK_SIZE`] gets its own.
@@ -266,6 +271,22 @@ impl OpenDataBlock {
     /// Bytes of the current `##DT` block.
     fn block_len(&self) -> u64 {
         HEADER_LEN as u64 + self.record_size as u64 * self.record_count
+    }
+
+    /// Bytes of the group's records in all blocks.
+    pub(super) fn data_len(&self) -> u64 {
+        self.dt_offsets[self.dt_offsets.len() - 1] + self.record_size as u64 * self.record_count
+    }
+
+    /// Bytes of the `##DT` block at `index`.
+    pub(super) fn length_of(&self, index: usize) -> u64 {
+        let end = self.dt_offsets.get(index + 1).copied();
+        HEADER_LEN as u64 + end.unwrap_or_else(|| self.data_len()) - self.dt_offsets[index]
+    }
+
+    /// Records written so far.
+    pub(super) fn records(&self) -> u64 {
+        self.total_record_count + self.record_count
     }
 
     fn check_count(&self, count: usize) -> Result<(), MdfError> {
@@ -513,22 +534,34 @@ impl MdfWriter {
         data_bytes: u32,
         invalidation_bytes: u32,
     ) -> Result<OpenDataBlock, MdfError> {
+        let known = |id: &str| {
+            (self.get_block_position(id)).ok_or_else(|| MdfError::InvalidArgument(format!("Block '{id}' not found")))
+        };
+        let (dg_position, cg_position) = (known(dg_id)?, known(cg_id)?);
         let (dt_id, position) = self.write_dt_header()?;
-        self.update_block_link(dg_id, 40, &dt_id)?;
+        self.update_block_link(dg_id, DG_DATA_LINK, &dt_id)?;
         self.update_block_u8(dg_id, 56, record_id_len)?;
         // cg_data_bytes and cg_inval_bytes.
         self.update_block_u32(cg_id, 96, data_bytes)?;
         self.update_block_u32(cg_id, 100, invalidation_bytes)?;
         self.started_groups.insert(cg_id.to_string(), data_bytes);
         Ok(OpenDataBlock {
-            dg_id: dg_id.to_string(),
+            dg_position,
+            cg_position,
             start_pos: position,
             record_size: record_id_len as usize + data_bytes as usize + invalidation_bytes as usize,
             record_count: 0,
             total_record_count: 0,
             channels: Vec::new(),
             dt_positions: vec![position],
-            dt_sizes: Vec::new(),
+            dt_offsets: vec![0],
+            published: Published {
+                listed: 1,
+                last_list: None,
+                unlinked: None,
+                reachable: 1,
+                records: 0,
+            },
             record_buf: Vec::new(),
             encoders: Vec::new(),
             vlsd_payloads: Vec::new(),
@@ -666,10 +699,10 @@ impl MdfWriter {
             self.with_dt(cg_id, Self::split_dt_block)?;
             dt = self.open_dts.get_mut(cg_id).expect("found above");
         }
-        self.file.write_all(&dt.record_buf)?;
+        self.file.write_at(self.offset, &dt.record_buf)?;
         self.offset += dt.record_buf.len() as u64;
         dt.record_count += 1;
-        Ok(())
+        self.flush_if_due()
     }
 
     /// Append one record to the open DTBLOCK as a verbatim byte copy.
@@ -687,7 +720,7 @@ impl MdfWriter {
         }
         if raw.is_empty() {
             dt.record_count += 1;
-            return Ok(());
+            return self.flush_if_due();
         }
         self.write_raw_records(cg_id, raw)
     }
@@ -712,7 +745,7 @@ impl MdfWriter {
             self.open_dt(cg_id)?.record_count += count as u64;
             records = rest;
         }
-        Ok(())
+        self.flush_if_due()
     }
 
     /// Count `records` records that store nothing: a group of virtual channels.
@@ -781,7 +814,7 @@ impl MdfWriter {
         encode: fn(&mut OpenDataBlock, &[T]) -> Result<(), MdfError>,
     ) -> Result<(), MdfError> {
         self.typed_dt(cg_id)?;
-        self.with_dt(cg_id, |writer, dt| {
+        let written = self.with_dt(cg_id, |writer, dt| {
             check(dt)?;
             let mut buffer = Vec::new();
             // Records count once they are written.
@@ -807,31 +840,61 @@ impl MdfWriter {
             writer.write_bytes(&buffer)?;
             dt.record_count += buffered;
             result
-        })
+        });
+        written.and(self.flush_if_due())
     }
 
-    /// Close the current `##DT` block of a group and start the next one. An
-    /// empty block is replaced instead, and its header stays unused in the file.
+    /// Close the current `##DT` block of a group and start the next one.
+    ///
+    /// When the records are published here, or the block was only cut short by
+    /// the lists of the last publishing, the new block is listed right away: no
+    /// other block then has to follow its records. A block cut short by another
+    /// group is listed at the next publishing, together with others.
     fn split_dt_block(&mut self, dt: &mut OpenDataBlock) -> Result<(), MdfError> {
-        if dt.record_count == 0 {
-            let (id, position) = self.write_dt_header()?;
-            dt.start_pos = position;
-            dt.dt_positions.pop();
-            dt.dt_positions.push(position);
-            if dt.dt_positions.len() == 1 {
-                self.update_block_link(&dt.dg_id, 40, &id)?;
+        let index = dt.dt_positions.len() - 1;
+        let listed = dt.published.listed;
+        if dt.record_count == 0 && (index >= listed || dt.published.last_list.is_none()) {
+            // Replace the empty block: its header stays unused in the file.
+            let (_, position) = self.write_dt_header()?;
+            if index < listed {
+                self.update_link(dt.dg_position + DG_DATA_LINK, position)?;
             }
+            dt.start_pos = position;
+            dt.dt_positions[index] = position;
             return Ok(());
         }
-        let size = dt.block_len();
-        self.update_link(dt.start_pos + 8, size)?;
-        // If the next block cannot be started, this one stays the current one.
+        if index >= dt.published.reachable {
+            // The length of a reachable block waits for the bytes it covers.
+            self.patch_unlinked(dt.start_pos + 8, dt.block_len())?;
+        }
+        let publish = self.live && (dt.room() == 0 || self.offset - self.published_at >= MAX_DT_BLOCK_SIZE as u64);
+        let end = dt.start_pos + dt.block_len();
+        let after_lists = end < self.offset && self.appended_lists == (end..self.offset);
+        let started = self.start_next_block(dt, publish, publish || after_lists);
+        if publish {
+            return started.and(self.publish(Some(dt), false));
+        }
+        started
+    }
+
+    /// Append the next `##DT` block of a group. If it cannot be written, the
+    /// current one stays the current one.
+    fn start_next_block(&mut self, dt: &mut OpenDataBlock, list_others: bool, list: bool) -> Result<(), MdfError> {
+        if list_others {
+            self.list_open_blocks()?;
+        }
+        let data_end = dt.data_len();
+        let list = if list { Some(self.write_list(dt, true)?) } else { None };
         let (_, position) = self.write_dt_header()?;
+        if let Some(list) = list {
+            self.append_to_chain(dt, list)?;
+            dt.published.listed = dt.dt_positions.len() + 1;
+        }
         dt.total_record_count += dt.record_count;
-        dt.dt_sizes.push(size);
-        dt.start_pos = position;
         dt.record_count = 0;
+        dt.start_pos = position;
         dt.dt_positions.push(position);
+        dt.dt_offsets.push(data_end);
         Ok(())
     }
 
@@ -851,7 +914,7 @@ impl MdfWriter {
     /// overhead.
     pub fn write_columns(&mut self, cg_id: &str, columns: &[ColumnData<'_>]) -> Result<(), MdfError> {
         self.typed_dt(cg_id)?;
-        self.with_dt(cg_id, |writer, dt| {
+        let written = self.with_dt(cg_id, |writer, dt| {
             let rows = check_columns(dt, columns)?;
             let mut buffer = Vec::new();
             let mut row = 0;
@@ -888,61 +951,80 @@ impl MdfWriter {
                 row += count;
             }
             Ok(())
-        })
+        });
+        written.and(self.flush_if_due())
     }
 
     /// Finalize the currently open DTBLOCK for a given channel group and patch its size field.
+    ///
+    /// After an error the group takes no more records;
+    /// [`finalize`](Self::finalize), or another call, tries again.
     pub fn finish_data_block(&mut self, cg_id: &str) -> Result<(), MdfError> {
-        let mut dt = self.open_dts.remove(cg_id).ok_or_else(|| not_open(cg_id))?;
-        let size = dt.block_len();
-        self.update_link(dt.start_pos + 8, size)?;
-        dt.dt_sizes.push(size);
-        dt.total_record_count += dt.record_count;
-        self.update_block_u64(cg_id, 80, dt.total_record_count)?;
-        if dt.total_record_count == 0 {
+        let (key, mut dt) = (self.open_dts.remove_entry(cg_id))
+            .or_else(|| self.unfinished_dts.remove_entry(cg_id))
+            .ok_or_else(|| not_open(cg_id))?;
+        if let Err(e) = self.finish_block(&mut dt) {
+            // At least make the records readable, if that still works.
+            let _ = self.publish(Some(&mut dt), false);
+            self.unfinished_dts.insert(key, dt);
+            return Err(e);
+        }
+        if dt.records() == 0 {
             // Nothing is lost by starting this group again.
             self.started_groups.remove(cg_id);
         }
+        Ok(())
+    }
 
-        if dt.dt_positions.len() > 1 {
-            let dl_id = self.next_id("dl");
+    fn finish_block(&mut self, dt: &mut OpenDataBlock) -> Result<(), MdfError> {
+        // Blocks can only be empty after an error.
+        let count = dt.dt_positions.len();
+        let mut used: Vec<usize> = (0..count).filter(|&i| dt.length_of(i) > HEADER_LEN as u64).collect();
+        if used.is_empty() {
+            used.push(0);
+        }
+        let positions: Vec<u64> = used.iter().map(|&i| dt.dt_positions[i]).collect();
+        let offsets: Vec<u64> = used.iter().map(|&i| dt.dt_offsets[i]).collect();
+        // One list of all blocks replaces the chain written so far.
+        let data = if let [only] = positions[..] {
+            only
+        } else {
             // Lengths in a list are those of the DATA SECTIONS: the block
             // length minus the 24-byte header. Only the last block may differ
             // in an equal-length list; blocks cut short because another group
             // wrote records need the offset of each one.
-            let lengths: Vec<u64> = dt.dt_sizes.iter().map(|size| size - HEADER_LEN as u64).collect();
-            let (last, others) = lengths.split_last().expect("several blocks");
-            let equal = others.iter().all(|len| len == &lengths[0]) && *last <= lengths[0];
-            let dl_block = if equal {
-                DataListBlock::new_equal(dt.dt_positions.clone(), lengths[0])
+            let length = offsets[1];
+            let last = dt.data_len() - offsets[offsets.len() - 1];
+            let equal = offsets.windows(2).all(|pair| pair[1] - pair[0] == length) && last <= length;
+            let list = if equal {
+                DataListBlock::new_equal(positions, length)
             } else {
-                let mut offsets = vec![0];
-                others
-                    .iter()
-                    .for_each(|len| offsets.push(offsets[offsets.len() - 1] + len));
-                DataListBlock::new_variable(dt.dt_positions.clone(), offsets)
+                DataListBlock::new_variable(positions, offsets)
             };
-            let dl_bytes = dl_block.to_bytes()?;
-            let _pos = self.write_block_with_id(&dl_bytes, &dl_id)?;
-            let dg_data_link_offset = 40;
-            self.update_block_link(&dt.dg_id, dg_data_link_offset, &dl_id)?;
+            let dl_id = self.next_id("dl");
+            self.write_block_with_id(&list.to_bytes()?, &dl_id)?
+        };
+        let mut signal_links = Vec::new();
+        for (payload, cn_id) in dt.vlsd_payloads.iter().zip(&dt.vlsd_channel_ids) {
+            if let (Some(payload), Some(cn_id)) = (payload, cn_id) {
+                let sd_id = self.next_id("sd");
+                self.write_signal_block(payload, &sd_id)?;
+                signal_links.push((cn_id, sd_id));
+            }
         }
 
-        for i in 0..dt.vlsd_payloads.len() {
-            let payload = match dt.vlsd_payloads[i].take() {
-                Some(p) => p,
-                None => continue,
-            };
-            let cn_id = match dt.vlsd_channel_ids[i].clone() {
-                Some(id) => id,
-                None => continue,
-            };
-            let sd_id = self.next_id("sd");
-            self.write_signal_block(&payload, &sd_id)?;
-            let cn_data_offset = 64u64;
-            self.update_block_link(&cn_id, cn_data_offset, &sd_id)?;
+        // Everything is written: now it can be linked and counted.
+        if self.live {
+            self.file.flush()?;
         }
-        Ok(())
+        for (cn_id, sd_id) in signal_links {
+            self.update_block_link(cn_id, CN_DATA_LINK, &sd_id)?;
+        }
+        self.patch_lengths(dt, count)?;
+        if count > 1 {
+            self.update_link(dt.dg_position + DG_DATA_LINK, data)?;
+        }
+        self.update_link(dt.cg_position + CG_CYCLE_COUNT, dt.records())
     }
 }
 

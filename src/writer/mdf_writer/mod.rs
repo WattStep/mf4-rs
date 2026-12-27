@@ -1,9 +1,5 @@
 //! Implementation of the MdfWriter struct split across several submodules
 
-use std::io::{Seek, Write};
-
-trait WriteSeek: Write + Seek {}
-impl<T: Write + Seek> WriteSeek for T {}
 use std::collections::HashMap;
 
 use crate::blocks::channel_block::ChannelBlock;
@@ -14,20 +10,27 @@ use crate::writer::mdf_writer::data::ChannelEncoder;
 pub mod data;
 mod init;
 mod io;
+mod publish;
 pub(crate) mod simple;
 mod vlsd;
 
 /// Helper structure tracking an open DTBLOCK during writing
 struct OpenDataBlock {
-    dg_id: String,
+    /// Addresses of the group's `##DG` and `##CG` blocks.
+    dg_position: u64,
+    cg_position: u64,
     start_pos: u64,
     record_size: usize,
     record_count: u64,
     /// Total number of records written across all DT blocks for this group
     total_record_count: u64,
     channels: Vec<ChannelBlock>,
+    /// Every `##DT` block of the group, the current one last.
     dt_positions: Vec<u64>,
-    dt_sizes: Vec<u64>,
+    /// Where the data of each block starts in the group's data stream.
+    dt_offsets: Vec<u64>,
+    /// What the file says about these blocks so far.
+    published: Published,
     /// The record being encoded. Every record sets all channels, and the bytes
     /// between them stay zero, so it is never cleared. Empty for raw records.
     record_buf: Vec<u8>,
@@ -46,16 +49,44 @@ struct OpenDataBlock {
     vlsd_channel_ids: Vec<Option<String>>,
 }
 
+/// How far the file already describes the `##DT` blocks of an open group.
+struct Published {
+    /// The first blocks that a written `##DL` names. The very first block needs
+    /// none: the data group links it.
+    listed: usize,
+    /// The last `##DL` of the chain, once there is one.
+    last_list: Option<u64>,
+    /// A link field and the `##DL` to put there: the lists from this one on are
+    /// written, but not reachable yet.
+    unlinked: Option<(u64, u64)>,
+    /// The first blocks a reader of the file can reach. The length in the
+    /// header of the last of them may only cover bytes that are in the file.
+    reachable: usize,
+    /// The group's record count in the file.
+    records: u64,
+}
+
 /// Writer for MDF blocks, ensuring 8-byte alignment and zero padding.
 /// Tracks block positions and supports updating links at a later stage.
 pub struct MdfWriter {
-    file: Box<dyn WriteSeek>,
+    file: Box<dyn io::Backend>,
     offset: u64,
+    /// Make records readable while writing. Off for the temporary files of cut
+    /// and merge, which nobody reads before they are complete.
+    live: bool,
+    /// The file's length when records were last published.
+    published_at: u64,
+    /// The bytes that the last publishing appended: only `##DL` blocks.
+    appended_lists: std::ops::Range<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    flush_timer: Option<publish::FlushTimer>,
     block_positions: HashMap<String, u64>,
     /// How many ids [`MdfWriter::next_id`] has given out per prefix.
     id_counters: HashMap<&'static str, usize>,
     attachment_count: usize,
     open_dts: HashMap<String, OpenDataBlock>,
+    /// Groups whose `finish_data_block` failed: `finalize` tries again.
+    unfinished_dts: HashMap<String, OpenDataBlock>,
     /// In-memory VLSD payload buffers keyed by channel id. Each entry holds
     /// the concatenated `[u32 length][bytes]…` stream collected between
     /// `start_signal_data_block` and `finish_signal_data_block`. Buffers are

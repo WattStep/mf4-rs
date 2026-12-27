@@ -5,6 +5,14 @@ use std::str::from_utf8;
 
 use crate::error::MdfError;
 
+/// `id_file` of a complete file.
+pub(crate) const FINALIZED_ID: &str = "MDF     ";
+/// `id_file` of a file that is still being written, or was left that way.
+pub(crate) const UNFINALIZED_ID: &str = "UnFinMF ";
+/// Bit of `id_unfin_flags`: the record counts of the channel groups may be too
+/// low.
+pub(crate) const UNFINALIZED_CYCLE_COUNTERS: u16 = 1;
+
 #[derive(Debug)]
 pub struct IdentificationBlock {
     pub file_identifier: String,
@@ -18,7 +26,7 @@ pub struct IdentificationBlock {
 impl Default for IdentificationBlock {
     fn default() -> Self {
         IdentificationBlock {
-            file_identifier: String::from("MDF     "),
+            file_identifier: String::from(FINALIZED_ID),
             version_identifier: String::from("4.10    "), // padded to 8 bytes
             program_identifier: String::from("mf4-rs  "), // padded to 8 bytes
             version_number: 410,                          // 4.10
@@ -144,7 +152,7 @@ impl IdentificationBlock {
                 ));
             }
         };
-        if file_identifier != "MDF     " {
+        if file_identifier != FINALIZED_ID {
             return Err(MdfError::FileIdentifierError(file_identifier));
         }
 
