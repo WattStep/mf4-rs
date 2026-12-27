@@ -347,9 +347,12 @@ and `finalize()` closes it. TypeScript runs in wasm without a filesystem:
 | | `add_linear_conversion(channel, offset, factor)` | `physical = offset + factor * raw`. |
 | | `add_value_to_text_conversion(channel, mapping, default_text)` | `mapping` is a list of `(raw integer, text)` pairs. |
 | | `add_attachment(file_name, data, mime_type?, comment?, compress?)` → index | Embed a file (with its MD5 checksum; zlib-compressed when `compress`, default `false`). Any time after `init_mdf_file` while no data block is open. Returns its index in `attachments`. Rust takes every argument explicitly (`mime_type` / `comment` as `Option<&str>`, `compress` as `bool`); TypeScript takes `{ mimeType, comment, compress }` as a third argument. |
+| | `set_compression(enabled)` | Compress the records and the text (`##DZ` blocks) while writing. Off by default. Call it before the first `start_data_block`. |
+| | `set_flush_interval(seconds, sync?)` | Not in TypeScript. Also `flush` whenever a write finds that this much time has passed; `None` (the default) turns it off. |
 | 4 | `start_data_block(group)` | After all channels and conversions of the group. Several groups may be open and written in turn; write batches then, because each switch starts a new block in the file. A group that already has records cannot be started again. |
 | | `write_record(group, values)` | One value per channel, in the order the channels were added. |
 | | `write_columns(group, columns)` | Many records at once: one typed array per channel. The fast path. |
+| | `flush(sync?)` | Not in TypeScript. Write out everything and make every record so far readable; with `sync` (default `false`) also force it onto the physical disk. |
 | | `finish_data_block(group)` | |
 | 5 | `finalize()` | Also finishes the groups that are still open. |
 
@@ -389,6 +392,29 @@ w.finish_data_block(g)
 w.finalize()
 ```
 
+### While a file is being written
+
+Until `finalize()` a file is marked as unfinalized (it starts with `UnFinMF `
+instead of `MDF     `). Its records become readable at every full block (4 MB
+of a group's records) and at every `flush()`: until then they are in memory or
+not listed in the file. Programs that open unfinalized files, such as asammdf,
+see the records up to that point. `Mdf`, `MdfIndex` and the file tools refuse
+such a file; `repair_file` turns the file of a crashed recording into a
+finished one.
+
+- `flush()` protects against a crash of the program, `flush(sync)` also
+  against a power cut. The second is much slower.
+- `set_flush_interval` looks at the clock when something is written; there is
+  no timer. The last records before a pause wait for the next write or `flush()`.
+- With text channels or compression, each flush starts new blocks in the file.
+  Flushing often makes such files larger and compression less effective.
+- Text and byte values are written as they arrive, so memory use does not grow
+  with the length of the recording. With compression, full blocks are
+  compressed on other threads (not in TypeScript); a writer that is faster
+  than the compression waits for it.
+- The TypeScript writer builds the file in memory, so nothing can read it
+  before `finalize()`.
+
 ## File tools
 
 | Contract | Rust | Python | TypeScript | |
@@ -397,6 +423,7 @@ w.finalize()
 | `cut_mdf_by_time(input, output, start, end)` | ✓ | ✓ | | Keep the records whose master (time) value lies in `[start, end]`, copied as they are stored; a group without a master is kept whole. Attachments are kept whole. A virtual channel becomes a stored one with the same values. Bounds match with a relative tolerance of 1e-12, so a time accumulated to 0.30000000000000004 lies within a bound of 0.3. |
 | `cut_mdf_by_utc(input, output, start, end)` | ✓ | ✓ | | The same with absolute UTC bounds (nanoseconds in Rust; `datetime`, ISO string or seconds in Python). A start time that the file marks as local time is taken as UTC. A group whose master is an angle, a distance or an index is kept whole. |
 | `merge_files(output, first, second)` | ✓ | ✓ | | Merge two recordings into one with a single time axis. The output starts when the earlier recording did, and **the times of the later one are shifted by the difference**; see below. Groups with the same name (or both without one) and the same layout, units and conversions are joined; all others stay separate. Records and channel properties are copied as they are stored. Both files' attachments are kept, an identical one once. |
+| `repair_file(input, output)` → `RepairReport` | ✓ | ✓ | | Finish the file of a recording that crashed or was never finalized; see below. |
 | `FileLayout` | ✓ | ✓ | | Block-level layout inspector (`from_file`, `to_text`, `to_tree`, `to_json`). |
 
 `to_column_oriented` options are `block_size`, `memory_budget`,
@@ -431,6 +458,17 @@ a maximum-length channel's valid length is held by another channel, reads
 return the whole field; cut and merge keep the link to that channel, a column
 does not. Members of a structure channel (a `##CN` list as composition) are not
 read or copied, only the structure itself is.
+
+`repair_file` lists every whole record it finds in the file, also those after
+the last `flush`, corrects lengths and record counts, and marks the file as
+finished. The report has `records` (in the output), `recovered_records` (of
+these, the ones the input did not list), `dropped_bytes` (data that could not
+be used: an incomplete record or block, zeros at the end, or blocks of which
+the group is not known) and `lost_channels` (names of text or byte channels
+whose values were never written; they read as invalid). A finished, intact file
+is copied unchanged. Files of other recorders are repaired when only record
+counts, the length of the last block or the end of the block list are missing,
+and refused otherwise.
 
 The path-based tools write a temporary file next to the output and rename it
 when it is complete, so the output may be one of the inputs, and a failed call

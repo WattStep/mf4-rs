@@ -53,10 +53,11 @@
         "add_channel", "add_time_channel", "add_float_channel", "add_float32_channel",
         "add_int_channel", "add_sint_channel", "add_string_channel", "set_time_channel",
         "add_linear_conversion", "add_value_to_text_conversion",
-        "add_attachment", "start_data_block", "write_record", "write_columns", "finish_data_block",
+        "add_attachment", "set_compression", "set_flush_interval",
+        "start_data_block", "write_record", "write_columns", "flush", "finish_data_block",
         "finalize"
       ],
-      "only": {},
+      "only": { "flush": ["rust", "python"], "set_flush_interval": ["rust", "python"] },
       "extra": {
         "rust": [
           "new", "new_with_capacity", "new_mmap", "new_from_writer",
@@ -116,13 +117,18 @@
     "ColumnReport": {
       "fields": ["source_groups", "time_groups", "signal_groups", "shared_time_groups", "data_blocks", "metadata_size", "file_size", "skipped_channels"],
       "methods": { "rust": [], "python": [], "typescript": [] }
+    },
+    "RepairReport": {
+      "fields": ["records", "recovered_records", "dropped_bytes", "lost_channels"],
+      "methods": { "rust": [], "python": [], "typescript": [] }
     }
   },
   "functions": {
     "to_column_oriented": ["rust", "python", "typescript"],
     "cut_mdf_by_time": ["rust", "python"],
     "cut_mdf_by_utc": ["rust", "python"],
-    "merge_files": ["rust", "python"]
+    "merge_files": ["rust", "python"],
+    "repair_file": ["rust", "python"]
   },
   "errors": {
     "base": { "rust": "MdfError", "python": "MdfException", "typescript": "Error" },
@@ -135,9 +141,9 @@
   "module_exports": {
     "python": [
       "Mdf", "MdfIndex", "MdfWriter", "Signal", "GroupInfo", "ChannelInfo", "AttachmentInfo", "SourceInfo",
-      "ColumnReport", "FileLayout", "BlockInfo", "LinkInfo", "GapInfo",
+      "ColumnReport", "RepairReport", "FileLayout", "BlockInfo", "LinkInfo", "GapInfo",
       "MdfException", "ChannelNotFoundError",
-      "to_column_oriented", "cut_mdf_by_time", "cut_mdf_by_utc", "merge_files"
+      "to_column_oriented", "cut_mdf_by_time", "cut_mdf_by_utc", "merge_files", "repair_file"
     ],
     "typescript": [
       "Mdf", "MdfIndex", "MdfWriter", "ChannelNotFoundError",
@@ -153,9 +159,9 @@
     ],
     "rust": [
       "Mdf", "MdfIndex", "MdfReader", "MdfWriter", "Signal", "GroupInfo", "ChannelInfo",
-      "ConversionInfo", "GroupRef", "ReadOptions", "TimeRange", "AttachmentInfo", "SourceInfo", "ColumnOptions", "ColumnReport",
+      "ConversionInfo", "GroupRef", "ReadOptions", "TimeRange", "AttachmentInfo", "SourceInfo", "ColumnOptions", "ColumnReport", "RepairReport",
       "ColumnData", "FileLayout", "MdfError", "DataType", "DecodedValue", "Source",
-      "ByteRangeReader", "to_column_oriented", "cut_mdf_by_time", "cut_mdf_by_utc", "merge_files"
+      "ByteRangeReader", "to_column_oriented", "cut_mdf_by_time", "cut_mdf_by_utc", "merge_files", "repair_file"
     ]
   }
 }
