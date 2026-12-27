@@ -10,7 +10,7 @@ Details for each area are in `.claude/rules/*.md` and load when you open a match
 | `writer.md` | `src/writer/` |
 | `blocks-parsing.md` | `src/blocks/` (incl. conversions), `src/parsing/` |
 | `index.md` | `src/index/`, `src/io/` (range readers, HTTP), `fragments.rs` |
-| `file-operations.md` | `column.rs`, `cut.rs`, `merge.rs`, `attachment.rs` |
+| `file-operations.md` | `column.rs`, `cut.rs`, `merge.rs`, `repair.rs`, `attachment.rs` |
 | `python-bindings.md` | `src/python.rs`, stubs, `python/`, Python tests |
 | `wasm-typescript.md` | `src/wasm.rs`, `js/` |
 | `tests.md` | `tests/` |

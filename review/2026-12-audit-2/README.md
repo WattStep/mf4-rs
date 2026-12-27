@@ -10,9 +10,9 @@
 
 | | Findings |
 |---|---|
-| Fixed, or the behaviour documented | 106 |
+| Fixed, or the behaviour documented | 107 |
 | Fixed in part | 5 |
-| Open: a decision for the maintainer, or not worth the risk now | 14 |
+| Open: a decision for the maintainer, or not worth the risk now | 13 |
 | Rejected by the maintainer | 1 |
 
 The most serious ones were silent: records lost when a file was finalized with a group still open, records at the edge of a UTC cut dropped in Python, 16-bit floats read as `NaN`, and files that made the TypeScript reader hang.
@@ -49,6 +49,10 @@ Where practical, a fix came with a test that was run against the old code and fa
 - API-1: a unit stored only in the conversion is used.
 - REGR-1: no warning about files written by v5.2.
 
+**Decided and done on 2026-12-27:**
+
+- FLOW-4: a file is marked as unfinalized until `finalize`. The readers refuse it, so its first 4 MB can no longer be read as before; `repair_file` recovers the records that reached the file instead.
+
 These change results on purpose. Three new reviewers checked them and the whole branch, and what they found was fixed. The comparison above was then repeated: 26 files differ, the 20 in the table and six whose channels now show the unit of their conversion. (It merges each file with itself, so it says nothing about shifted times. Those rest on `tests/merge_times.rs`, a comparison with asammdf, and about 24,000 random merges by a reviewer.)
 
 Left as it is: a time channel's conversion may state a physical range, which a merge does not widen by the shift.
@@ -58,7 +62,6 @@ Left as it is: a time channel's conversion may state a physical range, which a m
 | ID | Question | Recommendation |
 |---|---|---|
 | DUP2-2 | `MdfIndex` refuses a string channel whose list declares wrong offsets, `Mdf` reads it, perhaps wrongly. Refuse in both? | Yes, it is the only known disagreement between the readers |
-| FLOW-4 | A recording that was never finalized looks finished and shows only its first 4 MB. Mark it `UnFinMF ` until `finalize`? | Yes, but such files could then no longer be read in part |
 | REM-3, FLOW-8 | A replaced file of the same size is read with the old index. Compare the `ETag` or the start time? | Compare the `ETag` over HTTP, where it costs nothing |
 | BIND-9 | An empty text channel comes back as `float64` in Python | Change it in the next major release |
 | BIND-5 | Using a Python `MdfWriter` from another thread panics | Documented. A fix needs a redesign or `unsafe` |
@@ -101,7 +104,7 @@ Severity as the reviewer gave it. *done* means fixed; *documented* means the beh
 | PAR-4 | medium | Maximum-length channels ignore their size channel | part, decision |
 | CONV-2 | medium | CANopen and complex values read as nothing | documented |
 | FLOW-3 | medium | An angle, distance or index axis is treated as time | part: UTC cut done, `to_series` open |
-| FLOW-4 | medium | An unfinished recording looks finished | open, decision |
+| FLOW-4 | medium | An unfinished recording looks finished | done: marked `UnFinMF ` until `finalize`, records listed while writing, `repair_file` |
 | API-1 | medium | A unit kept in the conversion is lost | done |
 | API-3 | medium | A second `set_time_channel` has no effect | done |
 | WRI-5 | low | Label keys beyond 2^53 are rounded | done |
