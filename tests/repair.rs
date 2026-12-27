@@ -470,6 +470,8 @@ fn unlisted_blocks_and_records_are_added() {
         let mut extra = 0;
         if !with_text && !zip {
             // Records of the last block that its length does not cover.
+            let last = live.groups[0].data.blocks.last().unwrap().0;
+            put_u64(&mut live.bytes, last as usize + 8, 24);
             for i in live.groups[0].records..live.groups[0].records + 3 {
                 live.bytes.extend(record(i));
             }
@@ -486,29 +488,279 @@ fn unlisted_blocks_and_records_are_added() {
     }
 }
 
+/// A group of one byte channel with records of `size` bytes.
+fn byte_group(writer: &mut MdfWriter, name: &str, size: u32) -> String {
+    let id = writer.add_channel_group(Some(name)).unwrap();
+    let channel = writer.add_channel_with(&id, None, |ch| {
+        ch.name = Some(name.to_string());
+        ch.data_type = DataType::ByteArray;
+        ch.bit_count = size * 8;
+    });
+    channel.unwrap();
+    writer.start_data_block(&id).unwrap();
+    id
+}
+
+fn write_bytes(writer: &mut MdfWriter, id: &str, records: &[Vec<u8>]) {
+    for record in records {
+        let value = DecodedValue::ByteArray(record.clone());
+        writer.write_record(id, &[value]).unwrap();
+    }
+}
+
+/// Check that channel `name` starts with `records` and return how many it has.
+fn check_bytes(path: &str, name: &str, records: &[Vec<u8>]) -> usize {
+    let values = Mdf::from_file(path).unwrap().read(name, None).unwrap().values;
+    assert!(values.len() <= records.len());
+    for (i, (value, record)) in values.iter().zip(records).enumerate() {
+        assert_eq!(
+            value,
+            &Some(DecodedValue::ByteArray(record.clone())),
+            "{name}, record {i}"
+        );
+    }
+    values.len()
+}
+
+fn new_writer(path: &str) -> MdfWriter {
+    let mut writer = MdfWriter::new(path).unwrap();
+    writer.init_mdf_file().unwrap();
+    writer
+}
+
 #[test]
-fn a_length_can_be_corrected_later_than_the_next_block_starts() {
-    // The first group's listed block got five more records before another
-    // group wrote, and then a block that is not listed.
-    for more in [0, 1] {
-        let mut live = Live::new(2, false);
-        live.write(0, 20, false, false, true);
-        live.write(1, 20, false, false, true);
-        live.write(0, 20, false, false, true);
-        for _ in 0..5 {
-            let i = live.groups[0].records;
-            live.bytes.extend(record(i));
-            live.groups[0].records += 1;
-            live.groups[0].data.blocks[1].1 += PLAIN as u64;
+fn a_second_repair_gives_no_blocks_to_an_idle_group() {
+    // The blocks behind the flush may be of either busy group. The idle one is
+    // the only one that could take them after the first repair.
+    let path = tmp("idle.mf4");
+    let mut writer = new_writer(&path);
+    let ids = [0, 1, 2].map(|g| add_group(&mut writer, g, false));
+    ids.iter().for_each(|id| writer.start_data_block(id).unwrap());
+    write_records(&mut writer, &ids[0], false, 0..100);
+    write_records(&mut writer, &ids[1], false, 0..50);
+    writer.flush(false).unwrap();
+    write_records(&mut writer, &ids[0], false, 100..200);
+    write_records(&mut writer, &ids[1], false, 50..80);
+    write_records(&mut writer, &ids[0], false, 200..210);
+    drop(writer);
+    let (output, report) = repaired(&path);
+    assert_eq!([0, 1, 2].map(|g| check_group(&output, g, false)), [100, 50, 0]);
+    assert!(report.dropped_bytes >= 140 * PLAIN as u64);
+}
+
+#[test]
+fn a_finished_file_with_an_idle_group_and_unused_blocks_is_copied() {
+    for (with_text, compress) in [(false, false), (true, false), (false, true), (true, true)] {
+        for idle_last in [false, true] {
+            let path = tmp("unused.mf4");
+            let mut writer = new_writer(&path);
+            writer.set_compression(compress).unwrap();
+            let ids = [0, 1, 2].map(|g| add_group(&mut writer, g, with_text));
+            ids.iter().for_each(|id| writer.start_data_block(id).unwrap());
+            for i in 0..30 {
+                write_records(&mut writer, &ids[0], with_text, i..i + 1);
+                write_records(&mut writer, &ids[2 - usize::from(idle_last)], with_text, i..i + 1);
+                if i % 7 == 0 {
+                    writer.flush(false).unwrap();
+                }
+            }
+            writer.finalize().unwrap();
+            assert_eq!(assert_copied(&path).records, 60);
         }
-        live.write(1, 3, false, false, false);
-        if more > 0 {
-            live.write(0, 4, false, false, false);
+    }
+}
+
+#[test]
+fn records_that_look_like_blocks() {
+    // Another MF4 file in pieces, and text that starts like a block.
+    let file = std::fs::read(written("embedded.mf4", 2, true, 40, true)).unwrap();
+    let piece = |bytes: &[u8]| {
+        let mut record = bytes.to_vec();
+        record.resize(64, 0);
+        record
+    };
+    let mut records: Vec<Vec<u8>> = (1..=50).map(|i| vec![i; 64]).collect();
+    records.push(piece(b"##INIT sequence"));
+    records.push(piece(b"##"));
+    records.extend(file.chunks(64).map(piece));
+    records.extend((1..=50).map(|i| vec![i; 64]));
+    let count = records.len();
+
+    let path = tmp("embedded_live.mf4");
+    let mut block = Vec::new();
+    for flushed in [0, 50, 51, 52, 60] {
+        let mut writer = new_writer(&path);
+        let id = byte_group(&mut writer, "B", 64);
+        write_bytes(&mut writer, &id, &records[..flushed]);
+        writer.flush(false).unwrap();
+        write_bytes(&mut writer, &id, &records[flushed..]);
+        drop(writer);
+        let (output, report) = repaired(&path);
+        assert_eq!(check_bytes(&output, "B", &records), count, "{flushed} flushed");
+        assert_eq!(
+            (report.recovered_records, report.dropped_bytes),
+            ((count - flushed) as u64, 0)
+        );
+        if flushed == 0 {
+            block = std::fs::read(&path).unwrap();
         }
-        let (output, report) = repaired(&live.save("late_length.mf4"));
-        let counts = [0, 1].map(|g| check_group(&output, g, false));
-        assert_eq!(counts, [45 + 4 * more, 23]);
-        assert_eq!((report.recovered_records, report.dropped_bytes), (8 + 4 * more, 0));
+    }
+
+    // One group of version 7: nothing else can follow its last block.
+    std::fs::write(&path, &block).unwrap();
+    as_version_7(&path);
+    let (output, _) = repaired(&path);
+    assert_eq!(check_bytes(&output, "B", &records), count);
+
+    // With two, records could be blocks of the other group. Fewer records are
+    // all right, wrong ones are not.
+    let mut writer = new_writer(&path);
+    let id = byte_group(&mut writer, "B", 64);
+    let other = byte_group(&mut writer, "C", 16);
+    let others: Vec<Vec<u8>> = (1..=9).map(|i| vec![i; 16]).collect();
+    write_bytes(&mut writer, &other, &others);
+    write_bytes(&mut writer, &id, &records);
+    drop(writer);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // That version did not correct the length and the count of the first one.
+    let dg = u64_at(&bytes, u64_at(&bytes, 88) as usize + 24) as usize;
+    let dt = u64_at(&bytes, dg + 40) as usize;
+    put_u64(&mut bytes, dt + 8, 24);
+    let cg = u64_at(&bytes, dg + 32) as usize;
+    put_u64(&mut bytes, cg + 80, 0);
+    std::fs::write(&path, bytes).unwrap();
+    as_version_7(&path);
+    let (output, report) = repaired(&path);
+    assert!(check_bytes(&output, "B", &records) >= 50);
+    assert_eq!(check_bytes(&output, "C", &others), 9);
+    assert!(report.dropped_bytes > 0);
+}
+
+#[test]
+fn a_file_that_ends_like_a_block_header() {
+    // The last block may be of either group. That a `#` follows 32 bytes of it
+    // does not prove that it has a length that only the first one can have.
+    let mut live = Live::new(1, false);
+    let path = tmp("sign.mf4");
+    let mut writer = new_writer(&path);
+    byte_group(&mut writer, "A", 16);
+    byte_group(&mut writer, "B", 24);
+    drop(writer);
+    live.bytes = std::fs::read(&path).unwrap();
+    for (dg, size) in [(u64_at(&live.bytes, 88) as usize, 16), (0, 24)] {
+        let dg = if dg == 0 {
+            u64_at(&live.bytes, u64_at(&live.bytes, 88) as usize + 24) as usize
+        } else {
+            dg
+        };
+        let at = live.append(&raw_block(b"##DT", &[], &vec![size as u8; size]));
+        put_u64(&mut live.bytes, dg + 40, at);
+    }
+    let block = live.append(&raw_block(b"##DT", &[], &[24; 32])) as usize;
+    put_u64(&mut live.bytes, block + 8, 24);
+    live.bytes.push(b'#');
+    let path = live.save("sign_cut.mf4");
+    as_version_7(&path);
+    let (output, _) = repaired(&path);
+    assert_eq!(check_bytes(&output, "A", &[vec![16; 16]]), 1);
+    assert_eq!(check_bytes(&output, "B", &[vec![24; 24]]), 1);
+}
+
+#[test]
+fn small_records_of_zeros_stay_in_their_place() {
+    let path = tmp("small.mf4");
+    let mut writer = new_writer(&path);
+    let small = byte_group(&mut writer, "A", 4);
+    let large = byte_group(&mut writer, "B", 20);
+    let records: Vec<Vec<u8>> = [1, 2, 3, 0, 5, 6, 7].map(|i| vec![i; 4]).to_vec();
+    let others: Vec<Vec<u8>> = [1, 2].map(|i| vec![i; 20]).to_vec();
+    write_bytes(&mut writer, &small, &records[..2]);
+    writer.flush(false).unwrap();
+    write_bytes(&mut writer, &small, &records[2..4]);
+    write_bytes(&mut writer, &large, &others[..1]);
+    write_bytes(&mut writer, &small, &records[4..]);
+    write_bytes(&mut writer, &large, &others[1..]);
+    drop(writer);
+    let (output, _) = repaired(&path);
+    assert!(check_bytes(&output, "A", &records) >= 4);
+    check_bytes(&output, "B", &others);
+}
+
+#[test]
+fn many_groups_and_blocks_take_no_time() {
+    let path = tmp("many.mf4");
+    let mut writer = new_writer(&path);
+    let ids: Vec<String> = (0..4000).map(|_| byte_group(&mut writer, "B", 8)).collect();
+    drop(writer);
+    assert_eq!(ids.len(), 4000);
+    let mut bytes = std::fs::read(&path).unwrap();
+    for _ in 0..40_000 {
+        bytes.extend(raw_block(b"##DT", &[], &[7; 8]));
+    }
+    std::fs::write(&path, bytes).unwrap();
+    let start = std::time::Instant::now();
+    let report = repair_file(&path, &format!("{path}.repaired")).unwrap();
+    // One look at every group for each block takes a minute in a debug build.
+    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+    assert_eq!((report.records, report.dropped_bytes), (0, 40_000 * 32));
+}
+
+#[test]
+fn a_cut_list_is_written_anew_in_its_old_place() {
+    // The list of a finished file is its last block. The new one goes to the
+    // same address, so no link changes.
+    let path = tmp("list.mf4");
+    let mut writer = new_writer(&path);
+    let ids = [0, 1].map(|g| add_group(&mut writer, g, false));
+    ids.iter().for_each(|id| writer.start_data_block(id).unwrap());
+    for i in 0..20 {
+        ids.iter()
+            .for_each(|id| write_records(&mut writer, id, false, i..i + 1));
+    }
+    writer.finalize().unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    for missing in 1..30 {
+        let path = tmp("list_cut.mf4");
+        std::fs::write(&path, &bytes[..bytes.len() - missing]).unwrap();
+        let (output, _) = repaired(&path);
+        assert_eq!([0, 1].map(|g| check_group(&output, g, false)), [20, 20]);
+    }
+}
+
+#[test]
+fn blocks_that_overlap_do_not_panic() {
+    // A list, or a second group's data, inside the header of a block.
+    let mut live = Live::new(2, false);
+    live.write(0, 10, false, false, true);
+    live.write(1, 10, false, false, true);
+    let first = live.groups[0].data.blocks[0].0;
+    for (at, distance) in (8..=24).step_by(8).flat_map(|d| [(16, d), (0, d)]) {
+        let mut bytes = live.bytes.clone();
+        let inside = (first + distance) as usize;
+        bytes[inside..inside + 24].copy_from_slice(&raw_block(b"##DT", &[], &[])[..24]);
+        bytes[60] |= at as u8 >> 2;
+        put_u64(&mut bytes, live.groups[1].data.link, first + distance);
+        for own_mark in [true, false] {
+            let path = tmp("overlap.mf4");
+            std::fs::write(&path, &bytes).unwrap();
+            if !own_mark {
+                as_version_7(&path);
+            }
+            let _ = repair_file(&path, &format!("{path}.repaired"));
+        }
+    }
+}
+
+#[test]
+fn a_file_without_its_header_is_named() {
+    let whole = Live::new(1, false).bytes;
+    for bytes in [&b""[..], &whole[..10], &whole[..64], &whole[..167], &[0; 5000]] {
+        let error = refused(bytes);
+        assert!(
+            matches!(&error, MdfError::InvalidFile(text)
+            if text.contains("refused.mf4") && text.contains("never written")),
+            "{error}"
+        );
     }
 }
 
@@ -727,7 +979,6 @@ fn the_output_can_be_the_input() {
 
 #[test]
 fn what_is_no_repairable_file_is_refused() {
-    assert!(matches!(refused(b""), MdfError::TooShortBuffer { .. }));
     assert!(matches!(refused(&[b'x'; 500]), MdfError::FileIdentifierError(_)));
     let mut old = Live::new(1, false).bytes;
     old[8..12].copy_from_slice(b"3.30");

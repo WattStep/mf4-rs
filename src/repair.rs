@@ -6,7 +6,7 @@
 //! copy of the input, new block lists at its end, the changed links, lengths
 //! and counts, and the `MDF     ` mark as the very last step.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
@@ -47,6 +47,10 @@ const BLOCK_IDS: [&[u8; 4]; 15] = [
     b"##DT", b"##DV", b"##SD", b"##DZ", b"##DL", b"##HL", b"##DG", b"##CG", b"##CN", b"##TX", b"##MD", b"##CC",
     b"##SI", b"##AT", b"##FH",
 ];
+
+/// The writer splits the records of a group into blocks of this size, unless a
+/// single one is longer.
+const MAX_DT_LENGTH: u64 = 4 << 20;
 
 /// Where the first block may be: behind the identification.
 const FIRST_BLOCK: u64 = 64;
@@ -172,6 +176,8 @@ struct Stream {
     /// Bytes per record; 0 for signal data.
     record_size: u64,
     blocks: Vec<Block>,
+    /// Bytes in `blocks`, kept up to date while blocks are assigned.
+    len: u64,
     /// `blocks` as the input lists them.
     listed: Vec<Block>,
     /// Addresses of the `##DL` and `##HL` blocks.
@@ -184,8 +190,9 @@ struct Stream {
     refused: Vec<u64>,
     /// Blocks that no list names may belong here.
     takes: bool,
-    /// A block that may belong here could not be assigned. Adding a later one
-    /// would leave a hole.
+    /// Nothing can be added: a block that may belong here could not be
+    /// assigned, so a later one would leave a hole, or the last block is still
+    /// open. The stream still counts as a possible owner.
     blocked: bool,
 }
 
@@ -195,8 +202,9 @@ fn total_len(blocks: &[Block]) -> u64 {
 }
 
 impl Stream {
-    fn len(&self) -> u64 {
-        total_len(&self.blocks)
+    /// Position of the last block, or of the link to the first one.
+    fn last(&self) -> u64 {
+        self.blocks.last().map_or(self.link, |b| b.addr)
     }
 }
 
@@ -234,8 +242,55 @@ struct Candidate {
     block: Block,
     /// Whether it holds signal data.
     signal: bool,
-    /// The header of a `##DZ` block.
-    info: Option<DzInfo>,
+    /// The record size that a transposed `##DZ` block names.
+    columns: Option<u64>,
+    shape: Shape,
+}
+
+/// What decides how many bytes of a block are records of a given size.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Shape {
+    /// Bytes of data that are in the file.
+    len: u64,
+    /// Bytes of data that the header states.
+    declared: u64,
+    open: Option<OpenEnd>,
+}
+
+/// The data of a block whose header does not tell its length.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct OpenEnd {
+    /// Bytes up to the next block, or up to the end of the file (`at_end`).
+    room: u64,
+    /// The same without zeros at the end.
+    written: u64,
+    at_end: bool,
+}
+
+impl Shape {
+    /// How many bytes of the block are records of `size` bytes, or `None` if it
+    /// cannot hold such records.
+    fn records_len(&self, size: u64) -> Option<u64> {
+        if size == 0 {
+            return None;
+        }
+        let Some(OpenEnd { room, written, at_end }) = self.open else {
+            return self.declared.is_multiple_of(size).then_some(self.len);
+        };
+        let whole = room - room % size;
+        if at_end {
+            return Some(written.div_ceil(size).saturating_mul(size).min(whole).max(self.len));
+        }
+        if room - whole >= 8 || written > whole {
+            return None;
+        }
+        // Small records of zeros cannot be told from the padding.
+        let mut len = whole;
+        while len > 0 && room - (len - size) < 8 && written <= len - size {
+            len -= size;
+        }
+        Some(len)
+    }
 }
 
 /// The blocks that [`Repair::find_blocks`] comes across.
@@ -248,6 +303,10 @@ struct Found {
     lists: Vec<u64>,
     /// All others that are complete, with their ends.
     other: Vec<(u64, u64)>,
+    /// Blocks that are longer than their headers say.
+    open: HashMap<u64, OpenEnd>,
+    /// Bytes of the file without zeros at its end.
+    written: u64,
 }
 
 impl Found {
@@ -256,6 +315,41 @@ impl Found {
         let behind = (Bound::Excluded(position), Bound::Unbounded);
         self.starts.range(behind).next().copied()
     }
+
+    /// Forget what was found behind `position`: it may be records that look
+    /// like blocks.
+    fn forget_behind(&mut self, position: u64) {
+        self.data.retain(|&addr| addr <= position);
+        self.lists.retain(|&addr| addr <= position);
+        self.other.retain(|&(addr, _)| addr <= position);
+        self.open.retain(|&addr, _| addr <= position);
+    }
+}
+
+/// Which streams can own a block, without looking at each one for each block.
+#[derive(Default)]
+struct Owners {
+    /// The stream of each block that has one.
+    of: HashMap<u64, usize>,
+    /// Streams of records (`false`) or signal data by their length.
+    by_len: HashMap<(bool, u64), SameLen>,
+}
+
+#[derive(Default)]
+struct SameLen {
+    streams: Vec<usize>,
+    /// Blocks that none of `streams` can get.
+    hopeless: HashSet<(Shape, Option<u64>)>,
+}
+
+/// The streams with records of one size, or those of signal data.
+struct SizeClass {
+    size: u64,
+    /// In the order of their last blocks.
+    streams: Vec<usize>,
+    /// How many of `streams` end before the block in question.
+    before: usize,
+    blocked: bool,
 }
 
 struct Repair<'a> {
@@ -268,9 +362,16 @@ struct Repair<'a> {
     data_groups: Vec<(u64, usize, usize)>,
     /// Record count of groups that are left alone.
     other_records: u64,
+    /// The metadata of the last groups is not completely in the file.
+    left_out: bool,
     unsupported: Option<&'static str>,
     /// Data of a group that is not supported is cut off.
     damaged: bool,
+    /// Length of the longest `##DT` block the writer can have made.
+    longest: u64,
+    /// For the record sizes of streams that are `blocked`, and for signal data
+    /// (`true`), the length of the shortest such stream.
+    blocked: BTreeMap<(bool, u64), u64>,
     /// Links still allowed: all links together cannot be longer than the file.
     links: u64,
     /// Metadata blocks reached through links, with their ends.
@@ -286,6 +387,16 @@ struct Repair<'a> {
 }
 
 fn plan(data: &[u8]) -> Result<Outcome, MdfError> {
+    // The identification and the header block.
+    const METADATA: usize = 64 + 104;
+    if data.len() < METADATA && (data.len() < 64 || IdentificationBlock::from_unfinalized_bytes(data).is_ok())
+        || written_bytes(&data[..64]) == 0
+    {
+        return Err(MdfError::InvalidFile(format!(
+            "the recording was never written to the file, which has {} bytes and no complete header",
+            data.len()
+        )));
+    }
     let (id, finished) = IdentificationBlock::from_unfinalized_bytes(data)?;
     let policy = Policy {
         finished,
@@ -302,8 +413,11 @@ fn plan(data: &[u8]) -> Result<Outcome, MdfError> {
         groups: Vec::new(),
         data_groups: Vec::new(),
         other_records: 0,
+        left_out: false,
         unsupported: None,
         damaged: false,
+        longest: MAX_DT_LENGTH,
+        blocked: BTreeMap::new(),
         links: data.len() as u64 / 8,
         metadata: HashMap::new(),
         named: HashSet::new(),
@@ -432,6 +546,7 @@ impl<'a> Repair<'a> {
             self.streams.truncate(streams);
             self.data_groups.truncate(position);
         }
+        self.left_out = true;
         self.patches.push((self.data_groups[position - 1].0 + DG_NEXT_LINK, 0));
         Ok(())
     }
@@ -490,6 +605,7 @@ impl<'a> Repair<'a> {
 
         let record_size =
             u64::from(dg.record_id_len) + u64::from(cg.samples_byte_nr) + u64::from(cg.invalidation_bytes_nr);
+        self.longest = self.longest.max(record_size + 24);
         let stream = self.add_stream(addr + DG_DATA_LINK, dg.data_block_addr, Some(record_size))?;
         let mut channels = Vec::with_capacity(texts.len());
         for (addr, block) in texts {
@@ -522,6 +638,7 @@ impl<'a> Repair<'a> {
             signal,
             record_size: record_size.unwrap_or(0),
             blocks: Vec::new(),
+            len: 0,
             listed: Vec::new(),
             lists: Vec::new(),
             nil: false,
@@ -690,10 +807,10 @@ impl<'a> Repair<'a> {
         for group in &mut self.groups {
             group.open |= group.texts.iter().any(|t| self.streams[t.stream].cut);
         }
-        let mut owners = HashMap::new();
+        let mut owners = Owners::default();
         for (i, stream) in self.streams.iter().enumerate() {
             for block in &stream.blocks {
-                if owners.insert(block.addr, i).is_some() {
+                if owners.of.insert(block.addr, i).is_some() {
                     return Err(MdfError::InvalidFile(format!(
                         "the data block at {:#x} is listed twice",
                         block.addr
@@ -701,15 +818,11 @@ impl<'a> Repair<'a> {
                 }
             }
         }
-        let found = self.find_blocks();
-        for i in 0..self.streams.len() {
-            if self.streams[i].takes
-                && let Some(last) = self.streams[i].blocks.last()
-                && let Some(len) = self.settled_len(&self.streams[i], last, &found)
-                && let Some(last) = self.streams[i].blocks.last_mut()
-            {
-                last.len = len;
-            }
+        let mut found = self.find_blocks();
+        self.settle_listed(&mut found);
+        for (i, stream) in self.streams.iter().enumerate().filter(|(_, s)| s.takes) {
+            let same = owners.by_len.entry((stream.signal, stream.len)).or_default();
+            same.streams.push(i);
         }
         self.assign_listed(&found, &mut owners);
         self.assign_others(&found, &mut owners);
@@ -724,7 +837,7 @@ impl<'a> Repair<'a> {
             let Group { stream, open, .. } = self.groups[g];
             let records = match self.streams[stream].record_size {
                 0 => self.groups[g].block.cycles_nr,
-                size if !open => self.streams[stream].len() / size,
+                size if !open => total_len(&self.streams[stream].blocks) / size,
                 _ => self.finish_records(g, &mut report.lost_channels)?,
             };
             report.records = report.records.saturating_add(records);
@@ -749,10 +862,18 @@ impl<'a> Repair<'a> {
         for &(position, value) in &self.patches {
             changes.patch(position, value);
         }
-        if self.policy.finished && changes.patches.is_empty() {
+        if self.policy.finished && changes.patches.is_empty() && changes.appended.is_empty() {
             // E.g. a finished file with an empty group.
             report.dropped_bytes = 0;
             return Ok(Outcome { report, changes: None });
+        }
+        // A group without records looks like one of a crashed file. In the
+        // finished one it must not, or a second repair would give it the blocks
+        // that this one could not assign.
+        for stream in &self.streams {
+            if self.policy.own && stream.takes && stream.target != 0 && total_len(&stream.blocks) == 0 {
+                changes.patch(stream.link, 0);
+            }
         }
         Ok(Outcome {
             report,
@@ -816,6 +937,16 @@ impl<'a> Repair<'a> {
     }
 
     /// Walk over the blocks of the file as they lie behind each other.
+    ///
+    /// While this crate writes a file marked as unfinished, only the last block
+    /// in it can be longer than its header says, so the lengths lead from block
+    /// to block and everything behind the last header is records. Up to version
+    /// 7.0.0 every open group had such a block, with a stated length of 24.
+    /// Records are searched for the next header only there.
+    ///
+    /// Where the blocks do not follow each other in this way, the file is
+    /// damaged, or records were taken for blocks. Then only what lies before
+    /// the last block that is known from a link is used.
     fn find_blocks(&self) -> Found {
         let mut found = Found::default();
         found.starts.extend(self.metadata.keys());
@@ -823,62 +954,127 @@ impl<'a> Repair<'a> {
             found.starts.extend(stream.blocks.iter().map(|b| b.addr));
             found.starts.extend(&stream.lists);
         }
+        found.written = written_bytes(self.data);
+        let Policy { own, finished, .. } = self.policy;
         let last_listed = self.streams.iter().flat_map(|s| &s.blocks).map(|b| b.addr).max();
-        let mut position = match (self.policy.own, last_listed) {
+        let mut position = match (own, last_listed) {
             (true, _) => FIRST_BLOCK,
             (false, Some(last)) if self.streams.iter().any(|s| s.takes) => last,
             _ => return found,
         };
+        let one_open = !self.left_out && self.groups.iter().filter(|g| g.open).count() == 1;
+        let only_group = own && !finished && one_open && self.groups.iter().all(|g| g.texts.is_empty());
+        // The last block that a link leads to, as far as the walk got.
+        let mut known = 0;
+        // The block before `position`, if it is one that can be open.
+        let mut before = None;
+        // Metadata behind records that nothing refers to.
+        let mut stray = false;
+        // From here on there are only blocks without data.
+        let mut unused = false;
         while position < self.size() {
             if self.is_start_of_header(position) {
                 found.starts.insert(position);
                 break;
             }
-            let Some((id, end)) = self.block_here(position) else {
-                // The data of a block whose length was not written yet.
-                let next = found.next(position).unwrap_or(self.size());
-                position = self.find_header(position + 8, next).unwrap_or(next);
+            let next = found.next(position);
+            let limit = next.unwrap_or(self.size());
+            let is_known = found.starts.contains(&position);
+            let block = self.block_here(position, is_known);
+            // The writer lists a block of its only group before it starts it.
+            let only_records = only_group && before.is_some() && !is_known;
+            let block = block.filter(|&(id, end)| {
+                let holds_records = is_data(&id) && end > position + 24;
+                next.is_none_or(|next| end <= next)
+                    && !(own && stray && holds_records && !is_known)
+                    && !(only_records && is_data(&id))
+            });
+            let Some((id, end)) = block else {
+                let rest = &self.data[position as usize..limit as usize];
+                if let (true, false, None, Some(addr)) = (own, finished, next, before) {
+                    let records = &self.data[addr as usize + 24..];
+                    found.open.insert(addr, open_end(records, true));
+                } else if own && (next.is_some() || written_bytes(rest) > 0) {
+                    found.forget_behind(known);
+                }
+                (position, before) = (limit, None);
                 continue;
             };
             found.starts.insert(position);
-            match &id[2..] {
-                b"DT" | b"DV" | b"SD" | b"DZ" => found.data.push(position),
-                b"DL" => found.lists.push(position),
-                _ => {}
+            if is_known {
+                (known, stray) = (position, false);
             }
-            if !matches!(&id[2..], b"DT" | b"DV" | b"SD" | b"DZ") && end <= self.size() {
-                found.other.push((position, end));
+            if is_data(&id) {
+                found.data.push(position);
+            } else {
+                match &id {
+                    b"##DL" => found.lists.push(position),
+                    b"##HL" => {}
+                    _ => stray |= !is_known && !found.data.is_empty(),
+                }
+                if end <= self.size() {
+                    found.other.push((position, end));
+                }
+            }
+            let empty = &id == b"##DT" && end == position + 24;
+            before = (&id == b"##DT" && (is_known || empty)).then_some(position);
+            if own && finished && empty {
+                let header = self.find_header(end, limit);
+                // With one open group, only blocks without data can follow.
+                // The next block of the group itself starts when this one has got
+                // its length.
+                let last = next.is_none() && one_open;
+                let ends_with_block = |at| self.is_start_of_header(at) && self.data[at as usize..].starts_with(b"##DT");
+                unused = unused || (last && header.is_some_and(|at| !ends_with_block(at) && self.only_unused(at)));
+                let all = last && !unused;
+                let at = header.filter(|_| !all).unwrap_or(limit);
+                if at > end {
+                    let records = &self.data[end as usize..at as usize];
+                    // A few bytes at the end may be a header or records.
+                    let at_end = at == self.size() || self.is_start_of_header(at);
+                    found.open.insert(position, open_end(records, at_end));
+                }
+                position = at;
+                continue;
             }
             position = end.next_multiple_of(8);
         }
         found
     }
 
-    /// Id and end of the block at `position`, if there is one.
-    fn block_here(&self, position: u64) -> Option<([u8; 4], u64)> {
+    /// Id and end of the block at `position`, if there is one. If no link leads
+    /// there (`known`), all fields must fit the kind of block.
+    fn block_here(&self, position: u64, known: bool) -> Option<([u8; 4], u64)> {
         let bytes = slice_at(self.data, position, 24).ok()?;
         let header = BlockHeader::from_bytes(bytes).ok()?;
         let id: [u8; 4] = bytes[..4].try_into().expect("4 bytes");
-        let named = id.starts_with(b"##") && id[2..].iter().all(u8::is_ascii_uppercase);
-        let open = self.policy.flags & LAST_DT_LENGTH != 0 && &id == b"##DT";
-        let length = if open {
-            header.block_len.max(24)
-        } else {
-            header.block_len
+        let length = match self.policy.flags & LAST_DT_LENGTH != 0 && &id == b"##DT" {
+            true => header.block_len.max(24),
+            false => header.block_len,
         };
         let links = header.links_nr.checked_mul(8)?.checked_add(24)?;
         // An end that cannot be rounded up is none.
         let end = position.checked_add(length).filter(|&end| end < u64::MAX - 8)?;
-        (named && links <= length).then_some((id, end))
+        (id.starts_with(b"##") && links <= length && (known || self.is_header(position))).then_some((id, end))
     }
 
-    /// The first block header in `[from, to)`, where only records should be:
-    /// this crate's writer corrects the length of a block that is listed later
-    /// than it starts the next one. All fields must fit the kind of block.
-    fn find_header(&self, from: u64, to: u64) -> Option<u64> {
-        if !self.policy.own {
-            return None;
+    /// Whether nothing but blocks without data follows from `position` on:
+    /// those that the writer replaced, or metadata that is not linked yet.
+    fn only_unused(&self, mut position: u64) -> bool {
+        while position < self.size() && !self.is_start_of_header(position) {
+            match self.block_here(position, false) {
+                Some((id, end)) if !is_data(&id) || end == position + 24 => {
+                    position = end.next_multiple_of(8);
+                }
+                _ => return written_bytes(&self.data[position as usize..]) == 0,
+            }
         }
+        true
+    }
+
+    /// The first block header in `[from, to)`, where records of a file of
+    /// version 7.0.0 or earlier should be.
+    fn find_header(&self, from: u64, to: u64) -> Option<u64> {
         let words = self.data.get(from as usize..to as usize)?.chunks(8);
         let starts = words
             .enumerate()
@@ -897,8 +1093,9 @@ impl<'a> Repair<'a> {
         header.reserved0 == 0
             && BLOCK_IDS.iter().any(|id| *id == header.id.as_bytes())
             && match header.id.as_str() {
-                "##DT" | "##DV" | "##SD" | "##DZ" => links_nr == 0 && block_len >= 24,
-                "##DL" => links_nr > 1 && (16..=8 + 8 * links_nr).contains(&data),
+                "##DT" | "##DV" => links_nr == 0 && (24..=self.longest).contains(&block_len),
+                "##SD" | "##DZ" => links_nr == 0 && (24..=1 << 33).contains(&block_len),
+                "##DL" => links_nr > 1 && (16..=links_nr.saturating_mul(8).saturating_add(8)).contains(&data),
                 _ => links_nr <= 1 << 16 && block_len <= 1 << 32 && data > 0,
             }
     }
@@ -913,76 +1110,138 @@ impl<'a> Repair<'a> {
 
     /// The block that [`find_blocks`](Self::find_blocks) found at `addr`, or
     /// `None` if it is unusable.
-    fn candidate(&self, addr: u64) -> Option<Candidate> {
+    fn candidate(&self, addr: u64, found: &Found) -> Option<Candidate> {
         let header = self.header(addr)?;
-        if header.id != "##DZ" {
-            let signal = header.id == "##SD";
-            let block = self.data_block(addr, signal).ok()??;
-            return Some(Candidate {
+        let candidate = |signal, columns| {
+            let mut block = self.data_block(addr, signal).ok()??;
+            let declared = match block.zip {
+                Some(_) => block.len,
+                None => header.block_len.saturating_sub(24),
+            };
+            let mut open = found.open.get(&addr).copied();
+            // Zeros at the end of the file were never written.
+            let written = found.written.saturating_sub(addr + 24);
+            if self.policy.own && block.zip.is_none() && open.is_none() && written < block.len {
+                if signal {
+                    (block.len, block.cut) = (written, true);
+                } else {
+                    let room = std::mem::take(&mut block.len);
+                    let at_end = true;
+                    open = Some(OpenEnd { room, written, at_end });
+                }
+            }
+            let shape = Shape {
+                len: block.len,
+                declared,
+                open,
+            };
+            Some(Candidate {
                 block,
                 signal,
-                info: None,
-            });
+                columns,
+                shape,
+            })
+        };
+        if header.id != "##DZ" {
+            return candidate(header.id == "##SD", None);
         }
         let info = DzInfo::from_bytes(self.whole(addr)?).ok()?;
-        let signal = info.org_block_id() == "##SD";
-        let block = self.data_block(addr, signal).ok()??;
+        // Records are transposed by their size.
+        let transposed = info.zip_type == ZIP_TYPE_TRANSPOSE_DEFLATE;
+        let columns = transposed.then_some(u64::from(info.zip_parameter));
         // The header of a block may be on the disk, and its data not.
-        inflates(self.data, &block).then_some(Candidate {
-            block,
-            signal,
-            info: Some(info),
-        })
+        candidate(info.org_block_id() == "##SD", columns).filter(|c| inflates(self.data, &c.block))
     }
 
-    /// The length of `block` as part of `stream`, or `None` if it cannot be.
-    ///
-    /// The writer of this crate puts the right length into a block when the
-    /// group starts the next one, or later if the block was listed before. So
-    /// all bytes up to the following block are records, but for the padding.
-    fn settled_len(&self, stream: &Stream, block: &Block, found: &Found) -> Option<u64> {
-        let size = stream.record_size;
-        if stream.signal || block.cut || !self.policy.own {
-            return Some(block.len);
+    /// Give the listed blocks that are still open their real lengths.
+    fn settle_listed(&mut self, found: &mut Found) {
+        let Policy { own, finished, .. } = self.policy;
+        let mut doubtful = None;
+        for stream in &mut self.streams {
+            if own && stream.takes && !stream.signal {
+                for block in &mut stream.blocks {
+                    let Some(&open) = found.open.get(&block.addr) else {
+                        continue;
+                    };
+                    let shape = Shape {
+                        len: block.len,
+                        declared: block.len,
+                        open: Some(open),
+                    };
+                    block.len = shape.records_len(stream.record_size).unwrap_or_else(|| {
+                        // What ends the block is no block, but part of a record.
+                        doubtful = Some(doubtful.unwrap_or(block.addr).min(block.addr));
+                        open.room - open.room % stream.record_size.max(1)
+                    });
+                }
+                // Up to version 7.0.0 this block had got its length, or was
+                // replaced, before another one could follow.
+                let last_is_open = |b: &Block| b.len == 0 || found.open.contains_key(&b.addr);
+                stream.blocked = finished && !stream.cut && stream.blocks.last().is_some_and(last_is_open);
+            }
+            stream.len = total_len(&stream.blocks);
         }
-        if size == 0 {
-            return None;
+        for i in 0..self.streams.len() {
+            if self.streams[i].blocked {
+                self.block(i);
+            }
         }
-        let whole = block.len.is_multiple_of(size).then_some(block.len);
-        let (None, Some(next)) = (block.zip, found.next(block.addr)) else {
-            return whole;
-        };
-        let room = slice_at(self.data, block.addr + 24, next - block.addr - 24).ok()?;
-        let is_padding = |bytes: &[u8]| bytes.len() < 8 && written_bytes(bytes) == 0;
-        if is_padding(room.get(block.len as usize..)?) {
-            return whole;
+        if let Some(position) = doubtful {
+            found.forget_behind(position);
         }
-        let mut len = room.len() - room.len() % size as usize;
-        if !is_padding(&room[len..]) {
-            return None;
-        }
-        // Small records of zeros cannot be told from the padding.
-        while len > block.len as usize && is_padding(&room[len - size as usize..]) {
-            len -= size as usize;
-        }
-        Some(len as u64)
     }
 
-    /// The length `block` has as the next one of stream `i`, if it can be that.
-    fn fits(&self, i: usize, candidate: &Candidate, found: &Found) -> Option<u64> {
-        let Candidate { block, signal, .. } = candidate;
+    /// The length `candidate` has as the next block of stream `i`, if it can be
+    /// that.
+    fn fits(&self, i: usize, candidate: &Candidate) -> Option<u64> {
         let stream = &self.streams[i];
-        let last = stream.blocks.last().map_or(stream.link, |b| b.addr);
-        if !stream.takes || stream.signal != *signal || block.addr <= last {
+        if !stream.takes || stream.signal != candidate.signal || candidate.block.addr <= stream.last() {
             return None;
         }
-        self.settled_len(stream, block, found)
+        self.len_in(stream, candidate)
+    }
+
+    fn len_in(&self, stream: &Stream, candidate: &Candidate) -> Option<u64> {
+        match stream.signal || !self.policy.own {
+            true => Some(candidate.block.len),
+            false => candidate.shape.records_len(stream.record_size),
+        }
+    }
+
+    /// Add nothing more to stream `i`. From now on its real length is not known.
+    fn block(&mut self, i: usize) {
+        let stream = &mut self.streams[i];
+        stream.blocked = true;
+        let shortest = self
+            .blocked
+            .entry((stream.signal, stream.record_size))
+            .or_insert(u64::MAX);
+        *shortest = stream.len.min(*shortest);
+    }
+
+    /// Append `candidate` to stream `i`, with `len` bytes.
+    fn assign(&mut self, i: usize, candidate: Candidate, len: u64, owners: &mut Owners) {
+        let stream = &mut self.streams[i];
+        let before = (stream.signal, stream.len);
+        owners.of.insert(candidate.block.addr, i);
+        stream.blocks.push(Block { len, ..candidate.block });
+        stream.len = stream.len.saturating_add(len);
+        let is_open = candidate.shape.open.is_some();
+        if let Some(same) = owners.by_len.get_mut(&before) {
+            same.streams.retain(|&other| other != i);
+        }
+        let same = owners.by_len.entry((stream.signal, stream.len)).or_default();
+        same.streams.push(i);
+        same.hopeless.clear();
+        if is_open {
+            self.block(i);
+        }
     }
 
     /// Assign the blocks named by lists that are in the file, but were not
     /// linked any more. A list belongs to the stream that has its other blocks,
     /// or whose length is the offset it gives for the first new one.
-    fn assign_listed(&mut self, found: &Found, owners: &mut HashMap<u64, usize>) {
+    fn assign_listed(&mut self, found: &Found, owners: &mut Owners) {
         let linked: HashSet<u64> = self.streams.iter().flat_map(|s| s.lists.iter().copied()).collect();
         let refused: HashSet<u64> = self.streams.iter().flat_map(|s| s.refused.iter().copied()).collect();
         let data: HashSet<u64> = found.data.iter().copied().collect();
@@ -1001,32 +1260,28 @@ impl<'a> Repair<'a> {
             let named: Vec<(u64, u64)> = (list.data_links.iter().copied().zip(offsets))
                 .filter(|(link, _)| *link != 0)
                 .collect();
-            let known = named.iter().find_map(|(link, _)| owners.get(link)).copied();
+            let known = named.iter().find_map(|(link, _)| owners.of.get(link)).copied();
             let owner = known.or_else(|| continued.get(&addr).copied()).or_else(|| {
                 let &(link, offset) = (named.first()).filter(|(l, _)| data.contains(l) && !self.named.contains(l))?;
-                let candidate = self.candidate(link)?;
-                self.only_owner(&candidate, found, Some(offset)).map(|(owner, _)| owner)
+                let candidate = self.candidate(link, found)?;
+                self.owner_at(&candidate, offset, owners)
             });
             for (link, offset) in named {
                 self.named.insert(link);
                 let Some(owner) = owner else { continue };
-                if owners.get(&link) == Some(&owner) {
+                if owners.of.get(&link) == Some(&owner) {
                     continue;
                 }
-                let free = data.contains(&link) && !refused.contains(&link) && !owners.contains_key(&link);
+                let free = data.contains(&link) && !refused.contains(&link) && !owners.of.contains_key(&link);
                 let stream = &self.streams[owner];
-                let next = if free && !stream.blocked && offset == stream.len() {
-                    self.candidate(link)
-                } else {
-                    None
+                let next = match free && !stream.blocked && offset == stream.len {
+                    true => self.candidate(link, found),
+                    false => None,
                 };
-                match next.and_then(|next| Some((self.fits(owner, &next, found)?, next.block))) {
-                    Some((len, block)) => {
-                        self.streams[owner].blocks.push(Block { len, ..block });
-                        owners.insert(link, owner);
-                    }
+                match next.and_then(|next| Some((self.fits(owner, &next)?, next))) {
+                    Some((len, next)) => self.assign(owner, next, len, owners),
                     // The rest would leave a hole.
-                    None => self.streams[owner].blocked = true,
+                    None => self.block(owner),
                 }
             }
             if let Some(owner) = owner
@@ -1038,47 +1293,111 @@ impl<'a> Repair<'a> {
         self.named.extend(refused);
     }
 
-    /// Assign the remaining blocks where only one stream can own them.
-    fn assign_others(&mut self, found: &Found, owners: &mut HashMap<u64, usize>) {
-        for &addr in &found.data {
-            if owners.contains_key(&addr) || self.named.contains(&addr) {
-                continue;
-            }
-            let Some(candidate) = self.candidate(addr) else {
-                // Whose data is missing here is not known.
-                self.streams.iter_mut().for_each(|s| s.blocked = true);
-                continue;
-            };
-            let room = found.next(addr).unwrap_or(self.size()) - addr - 24;
-            if candidate.block.len == 0 && candidate.block.zip.is_none() && room < 8 {
-                continue; // Replaced by a later one.
-            }
-            if let Some((owner, len)) = self.only_owner(&candidate, found, None) {
-                let block = Block { len, ..candidate.block };
-                self.streams[owner].blocks.push(block);
-                owners.insert(addr, owner);
-            }
+    /// The one stream of length `offset` that can continue with `candidate`. If
+    /// there may be several, nothing can be added to any of them from here on.
+    fn owner_at(&mut self, candidate: &Candidate, offset: u64, owners: &mut Owners) -> Option<usize> {
+        let key = (candidate.shape, candidate.columns);
+        let same = owners.by_len.entry((candidate.signal, offset)).or_default();
+        if same.hopeless.contains(&key) {
+            return None;
         }
+        let signal = candidate.signal;
+        let fits = |size: u64| {
+            (signal || !self.policy.own || candidate.shape.records_len(size).is_some())
+                && (signal || candidate.columns.is_none_or(|columns| columns == size))
+        };
+        let fitting = same.streams.iter().copied();
+        let fitting: Vec<usize> = fitting.filter(|&i| fits(self.streams[i].record_size)).collect();
+        // A stream may have got longer by blocks that were not assigned.
+        let hidden = (self.blocked.iter()).any(|(&(s, size), &len)| s == signal && len <= offset && fits(size));
+        match fitting[..] {
+            [only] if !hidden && self.streams[only].last() < candidate.block.addr => return Some(only),
+            // Of a stream that has other blocks, which are not known.
+            [] if !hidden => (0..self.streams.len()).for_each(|i| self.block(i)),
+            _ => fitting.iter().for_each(|&i| self.block(i)),
+        }
+        same.hopeless.insert(key);
+        None
     }
 
-    /// The one stream that can continue with `candidate` (at stream position
-    /// `offset`, where that is known), and the block's length in it. If there
-    /// are several, nothing can be added to any of them from here on.
-    fn only_owner(&mut self, candidate: &Candidate, found: &Found, offset: Option<u64>) -> Option<(usize, u64)> {
-        let mut owners: Vec<(usize, u64)> = (0..self.streams.len())
-            .filter(|&i| offset.is_none_or(|offset| offset == self.streams[i].len()))
-            .filter_map(|i| Some((i, self.fits(i, candidate, found)?)))
-            .collect();
-        // Records are transposed by their size.
-        let columns = candidate.info.filter(|i| i.zip_type == ZIP_TYPE_TRANSPOSE_DEFLATE);
-        if let Some(info) = columns.filter(|_| owners.len() > 1 && !candidate.signal) {
-            owners.retain(|&(i, _)| self.streams[i].record_size == u64::from(info.zip_parameter));
+    /// Assign the remaining blocks where only one stream can own them.
+    fn assign_others(&mut self, found: &Found, owners: &mut Owners) {
+        let mut classes: BTreeMap<(bool, u64), Vec<usize>> = BTreeMap::new();
+        for (i, stream) in self.streams.iter().enumerate().filter(|(_, s)| s.takes) {
+            classes.entry((stream.signal, stream.record_size)).or_default().push(i);
         }
-        if let [only] = owners[..] {
-            return (!self.streams[only.0].blocked).then_some(only);
+        let classes = classes.into_iter().map(|((signal, size), mut streams)| {
+            streams.sort_by_key(|&i| self.streams[i].last());
+            let class = SizeClass {
+                size,
+                streams,
+                before: 0,
+                blocked: false,
+            };
+            (signal, class)
+        });
+        let (mut signals, mut records) = (Vec::new(), Vec::new());
+        classes.for_each(|(signal, class)| match signal {
+            true => signals.push(class),
+            false => records.push(class),
+        });
+        // Which of the classes fit a shape.
+        let mut fitting: HashMap<(bool, Shape), Vec<usize>> = HashMap::new();
+        for &addr in &found.data {
+            if owners.of.contains_key(&addr) || self.named.contains(&addr) {
+                continue;
+            }
+            let Some(candidate) = self.candidate(addr, found) else {
+                // Whose data is missing here is not known.
+                return;
+            };
+            let Candidate { signal, shape, .. } = candidate;
+            if shape.open.map_or(shape.declared, |open| open.written) == 0 {
+                continue; // Replaced by a later one.
+            }
+            let classes = if signal { &mut signals } else { &mut records };
+            let fitting = fitting.entry((signal, shape)).or_insert_with(|| {
+                let fits = |class: &SizeClass| signal || !self.policy.own || shape.records_len(class.size).is_some();
+                (0..classes.len()).filter(|&c| fits(&classes[c])).collect()
+            });
+            let sized = fitting
+                .iter()
+                .copied()
+                .find(|&c| candidate.columns == Some(classes[c].size));
+            let fitting = match &sized {
+                Some(sized) => std::slice::from_ref(sized),
+                None => &fitting[..],
+            };
+            let mut owner = None;
+            let mut count = 0;
+            for &c in fitting {
+                let class = &mut classes[c];
+                let behind = class.streams[class.before..].iter();
+                class.before += behind.take_while(|&&i| self.streams[i].last() < addr).count();
+                count += class.before;
+                if class.before > 0 {
+                    owner = Some(class.streams[0]);
+                }
+            }
+            match owner {
+                // Its records are none of this file's groups', so this is no
+                // block, and neither may the ones behind it be.
+                None => return,
+                Some(owner) if count == 1 => {
+                    if let (false, Some(len)) = (self.streams[owner].blocked, self.fits(owner, &candidate)) {
+                        self.assign(owner, candidate, len, owners);
+                    }
+                }
+                // It may be of any of them.
+                Some(_) => {
+                    for &c in fitting {
+                        if !std::mem::replace(&mut classes[c].blocked, true) {
+                            classes[c].streams.iter().for_each(|&i| self.block(i));
+                        }
+                    }
+                }
+            }
         }
-        owners.into_iter().for_each(|(i, _)| self.streams[i].blocked = true);
-        None
     }
 
     /// Correct the last block of every stream: the file may end before it, or
@@ -1113,7 +1432,7 @@ impl<'a> Repair<'a> {
             {
                 stream.blocks.pop();
             }
-            let total = stream.len();
+            let total = total_len(&stream.blocks);
             let size = stream.record_size;
             let Some(block) = stream.blocks.last_mut().filter(|b| b.zip.is_none()) else {
                 continue;
@@ -1123,7 +1442,7 @@ impl<'a> Repair<'a> {
                 if block.cut && own {
                     block.len = whole_entries(slice_at(data, begin, block.len)?);
                 }
-            } else if size > 0 && (own || flags & LAST_DT_LENGTH != 0) {
+            } else if size > 0 && !own && flags & LAST_DT_LENGTH != 0 {
                 let behind = begin + block.len;
                 let tail = slice_at(data, behind, limit(block.addr).saturating_sub(behind))?;
                 let whole = (total + tail.len() as u64) / size * size;
@@ -1140,12 +1459,12 @@ impl<'a> Repair<'a> {
         let group = &self.groups[g];
         let stream = &self.streams[group.stream];
         let size = stream.record_size;
-        let stored = stream.len() / size;
+        let stored = total_len(&stream.blocks) / size;
         let mut lost_here = Vec::new();
         let mut checked = Vec::new();
         for (i, text) in group.texts.iter().enumerate() {
             let invalid = text.block.flags & CN_FLAG_ALL_INVALID != 0;
-            if self.streams[text.stream].len() > 0 {
+            if total_len(&self.streams[text.stream].blocks) > 0 {
                 if !invalid {
                     let signal = self.sections(&self.streams[text.stream].blocks, true)?;
                     checked.push((&text.block, VlsdStream::from_sections(signal)));
@@ -1219,13 +1538,14 @@ impl<'a> Repair<'a> {
     /// Cut stream `i` to its first `length` bytes. Compressed data is written
     /// anew only to take away whole `records`: readers ignore a part of one.
     fn shorten(&mut self, i: usize, length: u64, records: bool) -> Result<(), MdfError> {
+        let mut excess = total_len(&self.streams[i].blocks).saturating_sub(length);
         loop {
             let stream = &mut self.streams[i];
-            let excess = stream.len().saturating_sub(length);
             let Some(block) = stream.blocks.last_mut().filter(|_| excess > 0) else {
                 return Ok(());
             };
             if excess >= block.len {
+                excess -= block.len;
                 stream.blocks.pop();
                 continue;
             }
@@ -1389,6 +1709,18 @@ fn append_list(blocks: &[Block], signal: bool, changes: &mut Changes) -> Result<
         zip_type,
     };
     Ok(changes.append(&header.to_bytes()?))
+}
+
+fn is_data(id: &[u8; 4]) -> bool {
+    matches!(id, b"##DT" | b"##DV" | b"##SD" | b"##DZ")
+}
+
+fn open_end(records: &[u8], at_end: bool) -> OpenEnd {
+    OpenEnd {
+        room: records.len() as u64,
+        written: written_bytes(records),
+        at_end,
+    }
 }
 
 /// Whether the compressed `block` holds what its header says.
