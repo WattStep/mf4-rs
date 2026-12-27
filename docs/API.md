@@ -467,7 +467,12 @@ these, the ones the input did not list), `dropped_bytes` (data that could not
 be used: an incomplete record or block, zeros at the end, or blocks of which
 the group is not known) and `lost_channels` (names of text or byte channels
 whose values were never written; they read as invalid). A finished, intact file
-is copied unchanged. Files of other recorders are repaired when only record
+is copied unchanged. Blocks written after the last flush do not say which group
+they belong to: when several groups with records of the same size take turns,
+they are dropped and counted, so flush regularly in such a recording. Records
+of zeros at the very end count as never written, unless they were flushed.
+Bytes after the last flush that look exactly like a block of the format, right
+where one could start, can be mistaken for it. Files of other recorders are repaired when only record
 counts, the length of the last block or the end of the block list are missing,
 and refused otherwise.
 
