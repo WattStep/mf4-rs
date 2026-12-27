@@ -275,13 +275,14 @@ impl MdfWriter {
             offset: 0,
             live: true,
             published_at: 0,
-            appended_lists: 0..0,
+            appended: 0..0,
             #[cfg(not(target_arch = "wasm32"))]
             flush_timer: None,
             block_positions: HashMap::new(),
             open_dts: HashMap::new(),
             unfinished_dts: HashMap::new(),
-            sd_buffers: HashMap::new(),
+            signal_streams: HashMap::new(),
+            pending_text: 0,
             id_counters: HashMap::new(),
             attachment_count: 0,
             last_dg: None,
@@ -458,13 +459,13 @@ impl MdfWriter {
     fn finish_open_blocks(&mut self) -> Result<(), MdfError> {
         let mut result = Ok(());
         let mut groups: Vec<(u64, String)> = (self.open_dts.iter().chain(&self.unfinished_dts))
-            .map(|(id, dt)| (dt.dt_positions[0], id.clone()))
+            .map(|(id, dt)| (dt.data.positions[0], id.clone()))
             .collect();
         groups.sort();
         for (_, id) in groups {
             result = result.and(self.finish_data_block(&id));
         }
-        let mut channels: Vec<(Option<u64>, String)> = (self.sd_buffers.keys())
+        let mut channels: Vec<(Option<u64>, String)> = (self.signal_streams.keys())
             .map(|id| (self.get_block_position(id), id.clone()))
             .collect();
         channels.sort();

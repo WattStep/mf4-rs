@@ -4,7 +4,7 @@
 // refer to bytes that are not there yet: publishing first writes out the
 // records and the lists of their blocks, and only then changes the lengths,
 // links and counts through which a reader gets to them.
-use super::data::{CG_CYCLE_COUNT, DG_DATA_LINK};
+use super::data::CG_CYCLE_COUNT;
 use super::*;
 use crate::blocks::data_list_block::DataListBlock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -89,13 +89,22 @@ impl MdfWriter {
     /// Make all records written so far reachable: those of the open groups and
     /// of `current`, a group taken out of `open_dts`.
     pub(super) fn publish(&mut self, current: Option<&mut OpenDataBlock>, sync: bool) -> Result<(), MdfError> {
-        self.with_open_blocks(current, |writer, blocks| {
-            // Lists that cannot be written keep only their own blocks unread.
-            let listed = writer.list_blocks(blocks);
+        if !self.live {
+            return self.write_out(sync);
+        }
+        self.with_unpublished(current, |writer, streams, blocks| {
+            let written = writer.write_streams(streams);
+            // What a group cannot write or list keeps only its own records
+            // from being readable.
+            let mut result = written.and(writer.write_groups(blocks));
+            let values_missing = streams.iter().any(|stream| stream.is_pending());
             writer.write_out(sync)?;
             writer.published_at = writer.offset;
-            let mut changed = false;
-            let mut result = listed;
+            if values_missing {
+                // Any raw record may refer to them.
+                return result;
+            }
+            let mut changed = writer.link_streams(streams)?;
             for dt in blocks {
                 match writer.publish_block(dt) {
                     Ok(published) => changed |= published,
@@ -109,94 +118,159 @@ impl MdfWriter {
         })
     }
 
-    /// Write the lists that the open groups still need, but do not link them.
-    pub(super) fn list_open_blocks(&mut self) -> Result<(), MdfError> {
-        self.with_open_blocks(None, |writer, blocks| writer.list_blocks(blocks))
+    /// Make the values of [`write_signal_data`](Self::write_signal_data)
+    /// reachable, not the records.
+    pub(super) fn publish_signal_streams(&mut self) -> Result<(), MdfError> {
+        if !self.live || self.signal_streams.is_empty() {
+            return Ok(());
+        }
+        self.with_unpublished(None, |writer, streams, _| {
+            writer.write_streams(streams)?;
+            writer.write_out(false)?;
+            writer.link_streams(streams).map(drop)
+        })
+    }
+
+    /// Write everything that a publishing needs, but link nothing: the values
+    /// and the lists of all groups in `open_dts`.
+    pub(super) fn write_pending(&mut self) -> Result<(), MdfError> {
+        self.with_unpublished(None, |writer, streams, blocks| {
+            writer.write_streams(streams).and(writer.write_groups(blocks))
+        })
     }
 
     fn write_out(&mut self, sync: bool) -> Result<(), MdfError> {
         Ok(if sync { self.file.sync() } else { self.file.flush() }?)
     }
 
-    /// Run `work` on the groups with unpublished records, in the order they
-    /// were started: none when nothing is to be published.
-    fn with_open_blocks(
+    /// Run `work` on the streams and groups with something to publish, in the
+    /// order they are in the file.
+    fn with_unpublished(
         &mut self,
         current: Option<&mut OpenDataBlock>,
-        work: impl FnOnce(&mut Self, &mut [&mut OpenDataBlock]) -> Result<(), MdfError>,
+        work: impl FnOnce(&mut Self, &mut [&mut SignalStream], &mut [&mut OpenDataBlock]) -> Result<(), MdfError>,
     ) -> Result<(), MdfError> {
         let mut open = std::mem::take(&mut self.open_dts);
+        let mut signals = std::mem::take(&mut self.signal_streams);
         let mut blocks: Vec<&mut OpenDataBlock> = (open.values_mut().chain(current))
-            .filter(|dt| self.live && dt.records() != dt.published.records)
+            .filter(|dt| dt.records() != dt.published_records || dt.has_pending_text())
             .collect();
-        blocks.sort_by_key(|dt| dt.dt_positions[0]);
-        let result = work(self, &mut blocks);
+        blocks.sort_by_key(|dt| dt.data.positions[0]);
+        let mut streams: Vec<&mut SignalStream> = signals.values_mut().collect();
+        streams.sort_by_key(|stream| stream.link());
+        let start = self.offset;
+        let result = work(self, &mut streams, &mut blocks);
+        if self.offset > start {
+            self.appended = start..self.offset;
+        }
         self.open_dts = open;
+        self.signal_streams = signals;
         result
     }
 
-    fn list_blocks(&mut self, blocks: &mut [&mut OpenDataBlock]) -> Result<(), MdfError> {
-        let start = self.offset;
+    fn write_streams(&mut self, streams: &mut [&mut SignalStream]) -> Result<(), MdfError> {
+        streams.iter_mut().try_for_each(|stream| self.write_stream(stream))
+    }
+
+    /// Write the kept values of `stream` and the list of their block.
+    fn write_stream(&mut self, stream: &mut SignalStream) -> Result<(), MdfError> {
+        self.write_signal_entries(stream)?;
+        stream.chain().map_or(Ok(()), |chain| self.list_blocks(chain))
+    }
+
+    /// [`write_stream`](Self::write_stream) for the channels of `dt`.
+    pub(super) fn write_text(&mut self, dt: &mut OpenDataBlock) -> Result<(), MdfError> {
+        (dt.signals.iter_mut().flatten()).try_for_each(|stream| self.write_stream(stream))
+    }
+
+    fn write_groups(&mut self, blocks: &mut [&mut OpenDataBlock]) -> Result<(), MdfError> {
         let mut result = Ok(());
         for dt in blocks {
-            if dt.dt_positions.len() > dt.published.listed {
-                let listed = self.write_list(dt, false).and_then(|list| {
-                    self.append_to_chain(dt, list)?;
-                    dt.published.listed = dt.dt_positions.len();
-                    Ok(())
-                });
-                result = result.and(listed);
-            }
-        }
-        if self.offset > start {
-            self.appended_lists = start..self.offset;
+            let written = self.write_text(dt).and_then(|()| self.list_blocks(&mut dt.data));
+            result = result.and(written);
         }
         result
     }
 
-    /// Write a `##DL` block with the blocks of `dt` that no list names yet and,
-    /// if `and_next`, the one whose header is written directly after it.
-    pub(super) fn write_list(&mut self, dt: &OpenDataBlock, and_next: bool) -> Result<u64, MdfError> {
-        let first = match dt.published.last_list {
-            Some(_) => dt.published.listed,
+    /// Write the list of the blocks of `chain` that no list names yet. A first
+    /// block that is still alone needs none.
+    fn list_blocks(&mut self, chain: &mut BlockChain) -> Result<(), MdfError> {
+        if chain.is_listed() {
+            return Ok(());
+        }
+        if let [only] = chain.positions[..] {
+            chain.unlinked = Some((chain.link, only));
+        } else {
+            let list = self.write_list(chain, None)?;
+            self.append_to_chain(chain, list)?;
+        }
+        chain.listed = chain.positions.len();
+        Ok(())
+    }
+
+    /// Write a `##DL` block with the blocks of `chain` that no list names yet.
+    /// With `next`, it also names a block that starts directly after it, with
+    /// the data from that offset on.
+    pub(super) fn write_list(&mut self, chain: &BlockChain, next: Option<u64>) -> Result<u64, MdfError> {
+        let first = match chain.last_list {
+            Some(_) => chain.listed,
             None => 0,
         };
-        let mut positions = dt.dt_positions[first..].to_vec();
-        let mut offsets = dt.dt_offsets[first..].to_vec();
-        if and_next {
+        let mut positions = chain.positions[first..].to_vec();
+        let mut offsets = chain.offsets[first..].to_vec();
+        if let Some(offset) = next {
             positions.push(0);
-            offsets.push(dt.data_len());
+            offsets.push(offset);
         }
         let mut list = DataListBlock::new_variable(positions, offsets);
-        if and_next && let Some(next) = list.data_links.last_mut() {
+        if next.is_some()
+            && let Some(position) = list.data_links.last_mut()
+        {
             // The length of a list is a multiple of 8.
-            *next = self.offset.next_multiple_of(8) + list.header.block_len;
+            *position = self.offset.next_multiple_of(8) + list.header.block_len;
         }
         self.write_block(&list.to_bytes()?)
     }
 
-    /// Continue the chain of `dt` with the `##DL` block at `list`. A reader
-    /// gets there once the records are published.
-    pub(super) fn append_to_chain(&mut self, dt: &mut OpenDataBlock, list: u64) -> Result<(), MdfError> {
-        let link = match dt.published.last_list {
-            Some(last) => last + DL_NEXT_LINK,
-            None => dt.dg_position + DG_DATA_LINK,
-        };
-        match dt.published.unlinked {
-            Some(_) => self.patch_unlinked(link, list)?,
-            None => dt.published.unlinked = Some((link, list)),
+    /// Continue `chain` with the `##DL` block at `list`. A reader gets there
+    /// once the records are published.
+    pub(super) fn append_to_chain(&mut self, chain: &mut BlockChain, list: u64) -> Result<(), MdfError> {
+        match (chain.last_list, chain.unlinked) {
+            // Instead of a first block, if that is not linked yet.
+            (None, _) => chain.unlinked = Some((chain.link, list)),
+            (Some(last), None) => chain.unlinked = Some((last + DL_NEXT_LINK, list)),
+            (Some(last), Some(_)) => self.patch_unlinked(last + DL_NEXT_LINK, list)?,
         }
-        dt.published.last_list = Some(list);
+        chain.last_list = Some(list);
         Ok(())
+    }
+
+    /// Lead readers to the listed blocks of `chain`, which are all in the file.
+    fn link_chain(&mut self, chain: &mut BlockChain) -> Result<bool, MdfError> {
+        let unlinked = chain.unlinked;
+        if let Some((link, address)) = unlinked {
+            self.update_link(link, address)?;
+            chain.unlinked = None;
+        }
+        chain.reachable = chain.listed;
+        Ok(unlinked.is_some())
+    }
+
+    fn link_streams(&mut self, streams: &mut [&mut SignalStream]) -> Result<bool, MdfError> {
+        let mut changed = false;
+        for chain in streams.iter_mut().filter_map(|stream| stream.chain()) {
+            changed |= self.link_chain(chain)?;
+        }
+        Ok(changed)
     }
 
     /// Make the lengths in the headers of the first `count` blocks right. All
     /// but two got theirs when they were closed.
     pub(super) fn patch_lengths(&mut self, dt: &OpenDataBlock, count: usize) -> Result<(), MdfError> {
-        let first = dt.published.reachable - 1;
-        self.update_link(dt.dt_positions[first] + 8, dt.length_of(first))?;
+        let first = dt.data.reachable - 1;
+        self.update_link(dt.data.positions[first] + 8, dt.length_of(first))?;
         if count - 1 > first {
-            self.update_link(dt.dt_positions[count - 1] + 8, dt.length_of(count - 1))?;
+            self.update_link(dt.data.positions[count - 1] + 8, dt.length_of(count - 1))?;
         }
         Ok(())
     }
@@ -204,22 +278,47 @@ impl MdfWriter {
     /// Lead readers to the listed blocks of `dt`, whose bytes are all in the
     /// file. Returns whether anything changed.
     fn publish_block(&mut self, dt: &mut OpenDataBlock) -> Result<bool, MdfError> {
-        let listed = dt.published.listed;
-        let records = match dt.dt_offsets.get(listed) {
+        let listed = dt.data.listed;
+        let records = match dt.data.offsets.get(listed) {
             Some(&end) => end / dt.record_size as u64,
             None => dt.records(),
         };
-        if records == dt.published.records {
+        if records == dt.published_records || dt.has_pending_text() {
             return Ok(false);
         }
-        self.patch_lengths(dt, listed)?;
-        if let Some((link, list)) = dt.published.unlinked {
-            self.update_link(link, list)?;
-            dt.published.unlinked = None;
+        // The values that the records refer to come first.
+        for chain in dt.signals.iter_mut().flatten().filter_map(SignalStream::chain) {
+            self.link_chain(chain)?;
         }
-        dt.published.reachable = listed;
+        self.patch_lengths(dt, listed)?;
+        self.link_chain(&mut dt.data)?;
         self.update_link(dt.cg_position + CG_CYCLE_COUNT, records)?;
-        dt.published.records = records;
+        dt.published_records = records;
         Ok(true)
+    }
+}
+
+impl BlockChain {
+    pub(super) fn new(link: u64) -> Self {
+        BlockChain {
+            link,
+            positions: Vec::new(),
+            offsets: Vec::new(),
+            listed: 0,
+            last_list: None,
+            unlinked: None,
+            reachable: 0,
+        }
+    }
+
+    pub(super) fn is_listed(&self) -> bool {
+        self.listed == self.positions.len()
+    }
+}
+
+impl OpenDataBlock {
+    /// Whether values of written records are not in a listed block yet.
+    fn has_pending_text(&self) -> bool {
+        self.signals.iter().flatten().any(SignalStream::is_pending)
     }
 }

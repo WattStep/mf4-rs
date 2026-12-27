@@ -1,9 +1,9 @@
 // Variable-length signal data (##SD / ##DL) writing for MdfWriter
 //
-// VLSD payloads are buffered in memory while the parent DT block is being
-// written, and only emitted to disk at `finish_signal_data_block` time. This
-// keeps the parent DT block contiguous on disk: ##SD blocks live AFTER the
-// DT block, not inside it.
+// Values are collected in memory and written as ##SD blocks when about 4 MB
+// are pending, or when their records are published. An ##SD block ends the ##DT
+// block before it, so this happens where a new ##DT block starts anyway.
+use super::data::text_is_due;
 use super::*;
 use crate::blocks::channel_block::CN_DATA_LINK;
 use crate::blocks::common::BlockHeader;
@@ -24,57 +24,166 @@ pub(super) fn entry_length(payload: &[u8]) -> Result<[u8; 4], MdfError> {
     })
 }
 
+/// The variable-length values of one channel: a stream of
+/// `[u32 length][payload]` entries, cut into `##SD` blocks between entries.
+pub(super) struct SignalStream {
+    /// Written blocks. `None` for a channel without a block in this file,
+    /// whose values are dropped.
+    chain: Option<BlockChain>,
+    /// Entries that are not in a block yet.
+    pending: Vec<u8>,
+    /// Bytes of `pending` that belong to written records.
+    kept: usize,
+    /// Where `pending` starts in the stream.
+    start: u64,
+}
+
+impl SignalStream {
+    /// For the channel block at `position`.
+    pub(super) fn new(position: Option<u64>) -> Self {
+        SignalStream {
+            chain: position.map(|position| BlockChain::new(position + CN_DATA_LINK)),
+            pending: Vec::new(),
+            kept: 0,
+            start: 0,
+        }
+    }
+
+    /// The offset of the next entry in the stream: what its record holds.
+    pub(super) fn end(&self) -> u64 {
+        self.start + self.pending.len() as u64
+    }
+
+    pub(super) fn append(&mut self, length: [u8; 4], payload: &[u8]) {
+        self.pending.extend_from_slice(&length);
+        self.pending.extend_from_slice(payload);
+    }
+
+    /// Keep the entries appended since the last call.
+    pub(super) fn keep(&mut self) {
+        self.kept = self.pending.len();
+    }
+
+    /// Drop the entries appended since the last [`keep`](Self::keep).
+    pub(super) fn undo(&mut self) {
+        self.pending.truncate(self.kept);
+    }
+
+    pub(super) fn is_pending(&self) -> bool {
+        self.kept > 0 || self.chain.as_ref().is_some_and(|chain| !chain.is_listed())
+    }
+
+    pub(super) fn link(&self) -> Option<u64> {
+        self.chain.as_ref().map(|chain| chain.link)
+    }
+
+    pub(super) fn chain(&mut self) -> Option<&mut BlockChain> {
+        self.chain.as_mut()
+    }
+}
+
 impl MdfWriter {
     /// Begin recording a ##SD chain for the given VLSD channel.
     ///
-    /// VLSD entries appended via [`write_signal_data`](Self::write_signal_data) are buffered in memory
-    /// until [`finish_signal_data_block`](Self::finish_signal_data_block) is called; the actual ##SD blocks
-    /// are emitted to disk only on finish, after the parent DT block has
-    /// been closed. This keeps the on-disk DT block contiguous.
+    /// For records written with [`write_raw_record`](Self::write_raw_record): each holds the offset of
+    /// its entry among those of [`write_signal_data`](Self::write_signal_data), where an entry takes 4
+    /// bytes more than its value. Write a value before the record that refers
+    /// to it, so that whoever reads the file meanwhile finds it.
     pub fn start_signal_data_block(&mut self, cn_id: &str) -> Result<(), MdfError> {
-        if self.sd_buffers.contains_key(cn_id) {
+        if self.signal_streams.contains_key(cn_id) {
             return Err(MdfError::InvalidArgument(
                 "signal data block already open for this channel".into(),
             ));
         }
-        self.sd_buffers.insert(cn_id.to_string(), Vec::new());
+        let position = self
+            .get_block_position(cn_id)
+            .ok_or_else(|| MdfError::InvalidArgument(format!("Channel block '{cn_id}' not found")))?;
+        self.signal_streams
+            .insert(cn_id.to_string(), SignalStream::new(Some(position)));
         Ok(())
     }
 
-    /// Buffer one VLSD entry for the channel.
+    /// Append one VLSD entry for the channel. Entries are written out when about
+    /// 4 MB are pending.
     pub fn write_signal_data(&mut self, cn_id: &str, payload: &[u8]) -> Result<(), MdfError> {
-        let buf = self
-            .sd_buffers
-            .get_mut(cn_id)
-            .ok_or_else(|| MdfError::InvalidArgument("no open signal data block for this channel".into()))?;
-        buf.extend_from_slice(&entry_length(payload)?);
-        buf.extend_from_slice(payload);
-        Ok(())
+        let unknown = || MdfError::InvalidArgument("no open signal data block for this channel".into());
+        if !self.signal_streams.contains_key(cn_id) {
+            return Err(unknown());
+        }
+        let length = entry_length(payload)?;
+        let size = length.len() + payload.len();
+        if text_is_due(self.pending_text, size) {
+            // Not published: a record may be waiting for this entry.
+            self.write_pending()?;
+        }
+        let stream = self.signal_streams.get_mut(cn_id).ok_or_else(unknown)?;
+        stream.append(length, payload);
+        stream.keep();
+        self.pending_text += size;
+        self.flush_if_due()
     }
 
-    /// Emit the buffered VLSD entries as one or more ##SD blocks (chained via
-    /// ##DL when the payload exceeds 4 MiB) and patch the
-    /// channel's `data` link to point at the resulting block.
-    ///
-    /// Must be called after the parent DT block has been finalized so the
-    /// emitted ##SD blocks land cleanly after the DT block in the file.
+    /// Write what is left of the VLSD entries and link all of them to the
+    /// channel: as one ##SD block, or several in a ##DL list.
     pub fn finish_signal_data_block(&mut self, cn_id: &str) -> Result<(), MdfError> {
-        let (key, buffer) = self
-            .sd_buffers
+        let (key, mut stream) = self
+            .signal_streams
             .remove_entry(cn_id)
             .ok_or_else(|| MdfError::InvalidArgument("no open signal data block for this channel".into()))?;
-        let cn_pos = self
-            .get_block_position(cn_id)
-            .ok_or_else(|| MdfError::InvalidArgument(format!("Channel block '{}' not found", cn_id)));
-        let result = cn_pos.and_then(|cn_pos| {
-            let position = self.write_signal_stream(&buffer)?;
-            self.update_link(cn_pos + CN_DATA_LINK, position)
+        let result = self.complete_signal(&mut stream).and_then(|link| {
+            if self.live {
+                self.file.flush()?;
+            }
+            link.map_or(Ok(()), |(link, address)| self.update_link(link, address))
         });
         if result.is_err() {
             // Still open, so that `finalize` does not call the file complete.
-            self.sd_buffers.insert(key, buffer);
+            self.signal_streams.insert(key, stream);
         }
         result
+    }
+
+    /// Write the kept entries of `stream` as one `##SD` block.
+    pub(super) fn write_signal_entries(&mut self, stream: &mut SignalStream) -> Result<(), MdfError> {
+        if stream.kept == 0 {
+            return Ok(());
+        }
+        if let Some(chain) = &mut stream.chain {
+            let sd_id = self.next_id("sd");
+            let position = self.write_signal_block(&stream.pending[..stream.kept], &sd_id)?;
+            chain.positions.push(position);
+            chain.offsets.push(stream.start);
+        }
+        stream.start += stream.kept as u64;
+        self.pending_text -= stream.kept;
+        stream.pending.drain(..stream.kept);
+        // Do not hold on to the memory of one large value.
+        stream.pending.shrink_to(stream.kept.min(MAX_SD_BLOCK_SIZE as usize));
+        stream.kept = 0;
+        Ok(())
+    }
+
+    /// Write the rest of `stream` and the final list of its blocks. Returns the
+    /// link field of the channel and the address to put there.
+    pub(super) fn complete_signal(&mut self, stream: &mut SignalStream) -> Result<Option<(u64, u64)>, MdfError> {
+        self.write_signal_entries(stream)?;
+        let Some(chain) = &mut stream.chain else {
+            return Ok(None);
+        };
+        let address = match chain.positions[..] {
+            // Even a channel without values gets a block.
+            [] => {
+                let sd_id = self.next_id("sd");
+                self.write_signal_block(&[], &sd_id)?
+            }
+            [only] => only,
+            _ => {
+                let list = DataListBlock::new_variable(chain.positions.clone(), chain.offsets.clone());
+                let dl_id = self.next_id("dl");
+                self.write_block_with_id(&list.to_bytes()?, &dl_id)?
+            }
+        };
+        Ok(Some((chain.link, address)))
     }
 
     /// Write `buffer`, a sequence of `[u32 length][payload]` entries, as one

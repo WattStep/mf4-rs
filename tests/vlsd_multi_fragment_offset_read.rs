@@ -201,18 +201,18 @@ fn vlsd_multi_fragment_offset_read_round_trip() -> Result<(), MdfError> {
 
     // Pull the inline VLSD offsets the writer wrote into each parent record.
     // Record layout: 8 bytes time + 8 bytes VLSD slot.
-    let dt_block = layout
-        .blocks
-        .iter()
-        .find(|b| b.block_type == "##DT")
-        .expect("expected a ##DT block");
-    let dt_off = dt_block.offset as usize;
-    let dt_len = dt_block.size as usize;
-    let dt_data = &bytes[dt_off + 24..dt_off + dt_len];
+    // An ##SD block written between two records starts a new ##DT block.
+    let mut dt_blocks: Vec<_> = layout.blocks.iter().filter(|b| b.block_type == "##DT").collect();
+    dt_blocks.sort_by_key(|b| b.offset);
     let mut inline_offsets = Vec::new();
-    for rec in dt_data.as_chunks::<RECORD_LEN>().0 {
-        let off = u64::from_le_bytes(rec[8..16].try_into().unwrap());
-        inline_offsets.push(off);
+    for dt_block in dt_blocks {
+        let dt_off = dt_block.offset as usize;
+        let dt_len = dt_block.size as usize;
+        let dt_data = &bytes[dt_off + 24..dt_off + dt_len];
+        for rec in dt_data.as_chunks::<RECORD_LEN>().0 {
+            let off = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+            inline_offsets.push(off);
+        }
     }
     assert_eq!(inline_offsets.len(), payloads.len());
 

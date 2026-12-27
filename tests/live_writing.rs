@@ -25,9 +25,10 @@ fn is_marked(file: &[u8]) -> bool {
     }
 }
 
-/// The addresses of the data blocks of a data group. Checks that every block
-/// on the way is whole, and that the lists give the right offsets.
-fn data_blocks(file: &[u8], dg: usize) -> Vec<usize> {
+/// The addresses of the `id` blocks of the data that the link field at `link`
+/// leads to. Checks that every block on the way is whole, and that the lists
+/// give the right offsets.
+fn data_blocks(file: &[u8], link: usize, id: &[u8]) -> Vec<usize> {
     let whole = |at: usize, id: &[u8]| {
         assert!(
             at.is_multiple_of(8) && at + 24 <= file.len(),
@@ -38,12 +39,12 @@ fn data_blocks(file: &[u8], dg: usize) -> Vec<usize> {
         let end = at + u64_at(file, at + 8) as usize;
         assert!(end <= file.len(), "the block at {at} ends at {end} of {}", file.len());
     };
-    let data = u64_at(file, dg + 40) as usize;
+    let data = u64_at(file, link) as usize;
     if data == 0 {
         return Vec::new();
     }
-    if &file[data..data + 4] == b"##DT" {
-        whole(data, b"##DT");
+    if &file[data..data + 4] == id {
+        whole(data, id);
         return vec![data];
     }
     let (mut blocks, mut list, mut offset) = (Vec::new(), data, 0);
@@ -53,7 +54,7 @@ fn data_blocks(file: &[u8], dg: usize) -> Vec<usize> {
         let details = list + 32 + 8 * count;
         for i in 0..count {
             let block = u64_at(file, list + 32 + 8 * i) as usize;
-            whole(block, b"##DT");
+            whole(block, id);
             let expected = if file[details] == 1 {
                 u64_at(file, details + 8) * i as u64
             } else {
@@ -75,13 +76,54 @@ fn groups(file: &[u8]) -> Vec<(usize, u64, u64)> {
     while dg != 0 {
         let cg = u64_at(file, dg + 32) as usize;
         let size = u64::from(u32::from_le_bytes(file[cg + 96..cg + 100].try_into().unwrap()));
-        let bytes: u64 = (data_blocks(file, dg).iter())
+        let bytes: u64 = (data_blocks(file, dg + 40, b"##DT").iter())
             .map(|&block| u64_at(file, block + 8) - 24)
             .sum();
+        check_text(file, dg, cg, size as usize);
         groups.push((dg, u64_at(file, cg + 80), bytes.checked_div(size).unwrap_or(0)));
         dg = u64_at(file, dg + 24) as usize;
     }
     groups
+}
+
+/// The bytes in the blocks of [`data_blocks`].
+fn contents<'a>(file: &'a [u8], link: usize, id: &[u8]) -> Vec<&'a [u8]> {
+    (data_blocks(file, link, id).iter())
+        .map(|&at| &file[at + 24..at + u64_at(file, at + 8) as usize])
+        .collect()
+}
+
+/// Check that every record leads to a whole value of each variable-length
+/// channel, and return the sizes of the `##SD` blocks per channel.
+fn check_text(file: &[u8], dg: usize, cg: usize, size: usize) -> Vec<Vec<usize>> {
+    let mut sizes = Vec::new();
+    let mut cn = u64_at(file, cg + 32) as usize;
+    while cn != 0 {
+        if file[cn + 88] == 1 {
+            let blocks = contents(file, cn + 64, b"##SD");
+            // Where a value starts in the stream.
+            let (mut starts, mut stream) = (std::collections::HashSet::new(), 0);
+            for block in &blocks {
+                let mut at = 0;
+                while at < block.len() {
+                    starts.insert((stream + at) as u64);
+                    at += 4 + u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize;
+                }
+                assert_eq!(at, block.len(), "a value is cut");
+                stream += at;
+            }
+            sizes.push(blocks.iter().map(|block| block.len()).collect());
+            let offset = u32::from_le_bytes(file[cn + 92..cn + 96].try_into().unwrap()) as usize;
+            for records in contents(file, dg + 40, b"##DT") {
+                for record in records.chunks(size) {
+                    let at = u64_at(record, offset);
+                    assert!(starts.contains(&at), "no value at {at} of {stream}");
+                }
+            }
+        }
+        cn = u64_at(file, cn + 24) as usize;
+    }
+    sizes
 }
 
 /// The file as a reader sees it that ignores the unfinalized mark. The links
@@ -624,6 +666,313 @@ fn records_before_an_error_stay_readable() {
                 let published = |file: &[u8]| groups(file).iter().map(|g| g.1).collect::<Vec<_>>();
                 let (before, after) = (published(&before), published(&shared.bytes()));
                 assert!(before.iter().zip(&after).all(|(before, after)| before <= after));
+            }
+        }
+    }
+}
+
+/// A group with a float `v`, a text `s` and bytes `b`.
+fn text_group(w: &mut MdfWriter) -> String {
+    let g = w.add_channel_group(None).unwrap();
+    w.add_float_channel(&g, "v").unwrap();
+    w.add_string_channel(&g, "s").unwrap();
+    w.add_channel(&g, "b", DataType::ByteArray).unwrap();
+    g
+}
+
+/// Texts of very different lengths, some of them empty.
+fn text(i: usize) -> String {
+    let length = [0, 1, 3, 40, 1000][i % 5];
+    format!("{i:0length$}").chars().take(length).collect()
+}
+
+fn text_record(i: usize) -> [DecodedValue; 3] {
+    [
+        float(i as f64),
+        DecodedValue::String(text(i)),
+        DecodedValue::ByteArray(text(i * 7 + 1).into_bytes()),
+    ]
+}
+
+/// Both readers find exactly the first `counts` records of [`text_record`].
+fn check_text_records(file: Vec<u8>, counts: &[usize]) {
+    let mdf = Mdf::from_bytes(file.clone()).unwrap();
+    let index = MdfIndex::from_bytes(file.clone()).unwrap();
+    let mut index = index.open(Bytes(file));
+    for (group, &count) in counts.iter().enumerate() {
+        assert_eq!(mdf.groups().unwrap()[group].record_count, count as u64);
+        let options = ReadOptions::new().group(group);
+        for (position, channel) in ["v", "s", "b"].into_iter().enumerate() {
+            let expected: Vec<_> = (0..count).map(|i| Some(text_record(i)[position].clone())).collect();
+            assert!(mdf.read(channel, &options).unwrap().values == expected, "{channel}");
+            assert!(index.read(channel, &options).unwrap().values == expected, "{channel}");
+        }
+    }
+}
+
+fn live_file(path: &str) -> Vec<u8> {
+    let file = std::fs::read(path).unwrap();
+    assert!(is_marked(&file));
+    as_finished(file)
+}
+
+#[test]
+fn text_is_readable_after_every_flush() {
+    let path = tmp("text_flush.mf4");
+    for capacity in [1 << 20, 100, 0] {
+        let mut w = MdfWriter::new_with_capacity(&path, capacity).unwrap();
+        w.init_mdf_file().unwrap();
+        let ids = [0; 3].map(|_| text_group(&mut w));
+        ids.iter().for_each(|g| w.start_data_block(g).unwrap());
+        w.flush(false).unwrap();
+        // The last group stays without records.
+        check_text_records(live_file(&path), &[0, 0, 0]);
+        let mut counts = [0; 3];
+        for step in 0..60 {
+            let group = if step < 30 { step % 2 } else { 0 };
+            w.write_record(&ids[group], &text_record(counts[group])).unwrap();
+            counts[group] += 1;
+            let refused = [float(0.0), DecodedValue::String("lost".into()), float(1.0)];
+            if step % 3 == 0 {
+                w.write_record(&ids[group], &refused).unwrap_err();
+            }
+            if step < 20 || step % 7 == 0 {
+                w.flush(false).unwrap();
+                check_text_records(live_file(&path), &counts);
+                // Right after a write-out.
+                w.write_record(&ids[1 - group], &refused).unwrap_err();
+            }
+        }
+        let batch: Vec<_> = (counts[1]..counts[1] + 20).map(text_record).collect();
+        w.write_records(&ids[1], batch.iter().map(|r| &r[..])).unwrap();
+        counts[1] += 20;
+        w.finish_data_block(&ids[0]).unwrap();
+        w.flush(false).unwrap();
+        check_text_records(live_file(&path), &counts);
+        w.finalize().unwrap();
+        check_text_records(std::fs::read(&path).unwrap(), &counts);
+    }
+}
+
+#[test]
+fn an_interval_publishes_text_too() {
+    let path = tmp("text_interval.mf4");
+    let mut w = MdfWriter::new(&path).unwrap();
+    w.init_mdf_file().unwrap();
+    let g = text_group(&mut w);
+    w.start_data_block(&g).unwrap();
+    w.set_flush_interval(Some(0.0), false).unwrap();
+    for i in 0..20 {
+        w.write_record(&g, &text_record(i)).unwrap();
+        check_text_records(live_file(&path), &[i + 1]);
+    }
+    // Dropped: what is there stays, and stays marked.
+    drop(w);
+    check_text_records(live_file(&path), &[20]);
+}
+
+/// Much text fills blocks long before the records do.
+#[test]
+fn text_makes_blocks_of_4_mb() {
+    let path = tmp("text_heavy.mf4");
+    // One record at a time, and all in one batch.
+    for batch in [false, true] {
+        let mut w = MdfWriter::new(&path).unwrap();
+        w.init_mdf_file().unwrap();
+        let g = text_group(&mut w);
+        w.start_data_block(&g).unwrap();
+        let record = |i: usize| {
+            let text = DecodedValue::String(format!("{i:01000}"));
+            [float(i as f64), text, DecodedValue::ByteArray(vec![i as u8; 100])]
+        };
+        let rows = 15_000;
+        if batch {
+            let records: Vec<_> = (0..rows).map(record).collect();
+            w.write_records(&g, records.iter().map(|r| &r[..])).unwrap();
+        } else {
+            (0..rows).for_each(|i| w.write_record(&g, &record(i)).unwrap());
+        }
+        let blocks = |file: &[u8]| {
+            let (dg, _, records) = groups(file)[0];
+            let text = check_text(file, dg, u64_at(file, dg + 32) as usize, 24);
+            let data = data_blocks(file, dg + 40, b"##DT").len();
+            (records as usize, data, text)
+        };
+        let check = |file: &[u8], records: usize| {
+            let mdf = Mdf::from_bytes(file.to_vec()).unwrap();
+            assert_eq!(mdf.values("v", None).unwrap(), count_up(records));
+            let texts = mdf.read("s", None).unwrap().values;
+            assert!(texts.iter().enumerate().all(|(i, t)| *t == Some(record(i)[1].clone())));
+        };
+        // At most 4 MB of text were pending: 1108 bytes per record.
+        let file = live_file(&path);
+        let (seen, data, sizes) = blocks(&file);
+        assert!(seen < rows && seen + BLOCK / 1108 >= rows, "{seen} of {rows}");
+        assert_eq!(data, 4);
+        assert_eq!([sizes[0].len(), sizes[1].len()], [3, 3]);
+        check(&file, seen);
+        w.finalize().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let (seen, data, sizes) = blocks(&file);
+        assert_eq!((seen, data), (rows, 4));
+        assert_eq!([sizes[0].len(), sizes[1].len()], [4, 4]);
+        assert!(sizes.concat().iter().all(|&size| size <= BLOCK));
+        check(&file, rows);
+    }
+}
+
+#[test]
+fn values_around_the_block_size_and_larger() {
+    let path = tmp("large_values.mf4");
+    let limit = BLOCK - 24 - 4;
+    let sizes = [
+        0,
+        limit,
+        0,
+        limit - 1,
+        1,
+        limit + 1,
+        3,
+        2 * BLOCK,
+        2 * BLOCK,
+        10,
+        limit - 4,
+        0,
+        5,
+    ];
+    let value = |i: usize| DecodedValue::ByteArray(vec![i as u8; sizes[i]]);
+    for flush in [false, true] {
+        let mut w = MdfWriter::new(&path).unwrap();
+        w.init_mdf_file().unwrap();
+        let g = w.add_channel_group(None).unwrap();
+        w.add_channel(&g, "b", DataType::ByteArray).unwrap();
+        w.add_channel(&g, "c", DataType::ByteArray).unwrap();
+        w.start_data_block(&g).unwrap();
+        for i in 0..sizes.len() {
+            w.write_record(&g, &[value(i), value(sizes.len() - 1 - i)]).unwrap();
+            if flush {
+                w.flush(false).unwrap();
+                let mdf = Mdf::from_bytes(live_file(&path)).unwrap();
+                let expected: Vec<_> = (0..=i).map(|i| Some(value(i))).collect();
+                assert!(mdf.read("b", None).unwrap().values == expected);
+            }
+        }
+        w.finalize().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let (dg, count, records) = groups(&file)[0];
+        assert_eq!((count, records), (sizes.len() as u64, sizes.len() as u64));
+        for blocks in check_text(&file, dg, u64_at(&file, dg + 32) as usize, 16) {
+            // A larger block holds one value.
+            assert!(
+                blocks.iter().all(|&b| b <= BLOCK - 24 || sizes.contains(&(b - 4))),
+                "{blocks:?}"
+            );
+        }
+        let (mdf, index) = (Mdf::from_bytes(file).unwrap(), MdfIndex::from_file(&path).unwrap());
+        for (channel, reverse) in [("b", false), ("c", true)] {
+            let row = |i: usize| if reverse { sizes.len() - 1 - i } else { i };
+            let expected: Vec<_> = (0..sizes.len()).map(|i| Some(value(row(i)))).collect();
+            assert!(mdf.read(channel, None).unwrap().values == expected);
+            assert!(index.read(channel, None).unwrap().values == expected);
+        }
+    }
+}
+
+/// Values and records that the caller lays out.
+#[test]
+fn raw_signal_data_is_live() {
+    let path = tmp("raw_signal.mf4");
+    for finish_records_first in [false, true] {
+        let mut w = MdfWriter::new(&path).unwrap();
+        w.init_mdf_file().unwrap();
+        let g = w.add_channel_group(None).unwrap();
+        w.add_float_channel(&g, "v").unwrap();
+        let s = w.add_string_channel(&g, "s").unwrap();
+        w.start_data_block_for_cg_raw(&g, 0, 16, 0).unwrap();
+        w.start_signal_data_block(&s).unwrap();
+        w.start_signal_data_block(&s).unwrap_err();
+        let value = |i: usize| format!("{i},").repeat(70_000 + i);
+        let check = |file: Vec<u8>, count: usize| {
+            let mdf = Mdf::from_bytes(file).unwrap();
+            assert_eq!(mdf.values("v", None).unwrap(), count_up(count));
+            let expected: Vec<_> = (0..count).map(|i| Some(DecodedValue::String(value(i)))).collect();
+            assert!(mdf.read("s", None).unwrap().values == expected);
+        };
+        let mut offset = 0u64;
+        for i in 0..60 {
+            w.write_signal_data(&s, value(i).as_bytes()).unwrap();
+            let record = [(i as f64).to_le_bytes(), offset.to_le_bytes()].concat();
+            w.write_raw_record(&g, &record).unwrap();
+            offset += 4 + value(i).len() as u64;
+            if i % 13 == 0 {
+                w.flush(false).unwrap();
+                check(live_file(&path), i + 1);
+            }
+        }
+        if finish_records_first {
+            w.finish_data_block(&g).unwrap();
+            check(live_file(&path), 60);
+            w.finish_signal_data_block(&s).unwrap();
+        } else {
+            w.finish_signal_data_block(&s).unwrap();
+            w.finish_data_block(&g).unwrap();
+        }
+        check(live_file(&path), 60);
+        w.finalize().unwrap();
+        check(std::fs::read(&path).unwrap(), 60);
+    }
+}
+
+/// [`records_before_an_error_stay_readable`] for text, which fills the blocks.
+#[test]
+fn text_before_an_error_stays_readable() {
+    let large = |i: usize| DecodedValue::String(format!("{i:02}").repeat(500_000));
+    let story = |shared: &Shared| {
+        let mut w = MdfWriter::new_from_writer(shared.clone());
+        w.init_mdf_file().unwrap();
+        let ids = [0; 2].map(|_| text_group(&mut w));
+        ids.iter().for_each(|g| w.start_data_block(g).unwrap());
+        let start = shared.0.borrow().done;
+        shared.0.borrow_mut().check = true;
+        let mut accepted = [Vec::new(), Vec::new()];
+        for i in 0..14 {
+            let group = usize::from(i % 5 == 2 || i == 8);
+            let bytes = DecodedValue::ByteArray(vec![i as u8; i]);
+            let record = [float(i as f64), large(i), bytes];
+            let written = if i % 4 == 3 {
+                w.write_records(&ids[group], [&record[..]])
+            } else {
+                w.write_record(&ids[group], &record)
+            };
+            if written.is_ok() {
+                accepted[group].push(i);
+            }
+            if i == 6 || i == 8 {
+                let _ = w.flush(false);
+            }
+        }
+        (start, accepted, w.finalize().is_ok())
+    };
+    let probe = Shared::default();
+    let (first, _, finalized) = story(&probe);
+    let last = probe.0.borrow().done;
+    assert!(finalized && last - first > 50, "{first}..{last}");
+    for n in first..last {
+        for end in [n + 1, usize::MAX] {
+            let shared = Shared::failing(n..end);
+            let (_, accepted, finalized) = story(&shared);
+            let file = shared.bytes();
+            assert_eq!(is_marked(&file), !finalized && n < last - 1, "operation {n}");
+            let mdf = Mdf::from_bytes(as_finished(file)).unwrap();
+            for (group, accepted) in accepted.iter().enumerate() {
+                let options = ReadOptions::new().group(group);
+                let texts = mdf.read("s", &options).unwrap().values;
+                let bytes = mdf.read("b", &options).unwrap().values;
+                assert!(texts.len() <= accepted.len() && (!finalized || texts.len() == accepted.len()));
+                for ((text, bytes), &i) in texts.iter().zip(&bytes).zip(accepted) {
+                    assert!(*text == Some(large(i)), "operation {n}: text of record {i}");
+                    assert!(*bytes == Some(DecodedValue::ByteArray(vec![i as u8; i])));
+                }
             }
         }
     }

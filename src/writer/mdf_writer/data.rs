@@ -1,6 +1,5 @@
 // Handling of DT blocks and record writing
 use super::*;
-use crate::blocks::channel_block::CN_DATA_LINK;
 use crate::blocks::common::{BlockHeader, DataType};
 use crate::blocks::data_list_block::DataListBlock;
 use crate::parsing::decoder::DecodedValue;
@@ -70,10 +69,10 @@ pub(super) enum ChannelEncoder {
         offset: usize,
         bytes: usize,
     },
-    /// VLSD channel: writes a 64-bit running offset into the DT record at
-    /// `offset`, and appends `[u32 length][payload]` to
-    /// `OpenDataBlock::vlsd_payloads[channel_index]`. Encoded by
-    /// `encode_record_values` (`encode()` cannot reach the payload buffer).
+    /// VLSD channel: writes the value's 64-bit offset in the channel's signal
+    /// data into the DT record at `offset`, and appends `[u32 length][payload]`
+    /// to `OpenDataBlock::signals[channel_index]`. Encoded by
+    /// `encode_record_values` (`encode()` cannot reach the stream).
     VlsdOffset {
         offset: usize,
         channel_index: usize,
@@ -275,18 +274,28 @@ impl OpenDataBlock {
 
     /// Bytes of the group's records in all blocks.
     pub(super) fn data_len(&self) -> u64 {
-        self.dt_offsets[self.dt_offsets.len() - 1] + self.record_size as u64 * self.record_count
+        self.data.offsets[self.data.offsets.len() - 1] + self.record_size as u64 * self.record_count
     }
 
     /// Bytes of the `##DT` block at `index`.
     pub(super) fn length_of(&self, index: usize) -> u64 {
-        let end = self.dt_offsets.get(index + 1).copied();
-        HEADER_LEN as u64 + end.unwrap_or_else(|| self.data_len()) - self.dt_offsets[index]
+        let end = self.data.offsets.get(index + 1).copied();
+        HEADER_LEN as u64 + end.unwrap_or_else(|| self.data_len()) - self.data.offsets[index]
     }
 
     /// Records written so far.
     pub(super) fn records(&self) -> u64 {
         self.total_record_count + self.record_count
+    }
+
+    /// The record in `record_buf` is written: its values may be, too.
+    fn keep_text(&mut self) {
+        self.signals.iter_mut().flatten().for_each(SignalStream::keep);
+    }
+
+    /// The record in `record_buf` is not written.
+    fn drop_text(&mut self) {
+        self.signals.iter_mut().flatten().for_each(SignalStream::undo);
     }
 
     fn check_count(&self, count: usize) -> Result<(), MdfError> {
@@ -310,40 +319,33 @@ impl OpenDataBlock {
 }
 
 /// Encode a record, handling VLSD channels by appending payloads to the
-/// per-channel buffers in `dt.vlsd_payloads` and writing the running offset
-/// into `dt.record_buf`. Non-VLSD channels are encoded in-place via
-/// `ChannelEncoder::encode`.
+/// streams in `dt.signals` and writing their offsets into `dt.record_buf`.
+/// Non-VLSD channels are encoded in-place via `ChannelEncoder::encode`.
+/// Returns how many bytes the streams grew, for `dt.keep_text` once the record
+/// is written, or `dt.drop_text` if that fails.
 ///
 /// All or nothing: if any value is refused, the payloads appended for earlier
 /// VLSD channels of the same record are rolled back, so a refused record
 /// leaves no trace in the `##SD` streams.
-fn encode_record(dt: &mut OpenDataBlock, values: &[DecodedValue]) -> Result<(), MdfError> {
-    if dt.vlsd_marks.is_empty() {
-        return encode_record_values(dt, values);
-    }
-    for (mark, payload) in dt.vlsd_marks.iter_mut().zip(dt.vlsd_payloads.iter().flatten()) {
-        *mark = payload.len();
-    }
+fn encode_record(dt: &mut OpenDataBlock, values: &[DecodedValue]) -> Result<usize, MdfError> {
     let result = encode_record_values(dt, values);
     if result.is_err() {
-        for (mark, payload) in dt.vlsd_marks.iter().zip(dt.vlsd_payloads.iter_mut().flatten()) {
-            payload.truncate(*mark);
-        }
+        dt.drop_text();
     }
     result
 }
 
-fn encode_record_u64(dt: &mut OpenDataBlock, values: &[u64]) -> Result<(), MdfError> {
+fn encode_record_u64(dt: &mut OpenDataBlock, values: &[u64]) -> Result<usize, MdfError> {
     for (encoder, &value) in dt.encoders.iter().zip(values) {
         if let ChannelEncoder::UInt { offset, bytes, bits } = encoder {
             check_unsigned_fits(value, *bits)?;
             dt.record_buf[*offset..*offset + *bytes].copy_from_slice(&value.to_le_bytes()[..*bytes]);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
-fn encode_record_f64(dt: &mut OpenDataBlock, values: &[f64]) -> Result<(), MdfError> {
+fn encode_record_f64(dt: &mut OpenDataBlock, values: &[f64]) -> Result<usize, MdfError> {
     for (encoder, &value) in dt.encoders.iter().zip(values) {
         match encoder {
             ChannelEncoder::F64 { offset } => {
@@ -355,7 +357,7 @@ fn encode_record_f64(dt: &mut OpenDataBlock, values: &[f64]) -> Result<(), MdfEr
             _ => {}
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// Store a column's values at `offset` in each record of `records`, `N` bytes
@@ -393,7 +395,8 @@ fn store_integers<T: Copy>(
     }
 }
 
-fn encode_record_values(dt: &mut OpenDataBlock, values: &[DecodedValue]) -> Result<(), MdfError> {
+fn encode_record_values(dt: &mut OpenDataBlock, values: &[DecodedValue]) -> Result<usize, MdfError> {
+    let mut text = 0;
     for (i, val) in values.iter().enumerate() {
         match &dt.encoders[i] {
             ChannelEncoder::VlsdOffset { offset, channel_index } => {
@@ -416,18 +419,15 @@ fn encode_record_values(dt: &mut OpenDataBlock, values: &[DecodedValue]) -> Resu
                     }
                 };
                 let length = super::vlsd::entry_length(bytes)?;
-                let buf = dt.vlsd_payloads[ch_idx]
-                    .as_mut()
-                    .expect("VLSD encoder requires payload buffer");
-                let cur = buf.len() as u64;
-                dt.record_buf[off..off + 8].copy_from_slice(&cur.to_le_bytes());
-                buf.extend_from_slice(&length);
-                buf.extend_from_slice(bytes);
+                let stream = dt.signals[ch_idx].as_mut().expect("VLSD encoder requires a stream");
+                dt.record_buf[off..off + 8].copy_from_slice(&stream.end().to_le_bytes());
+                stream.append(length, bytes);
+                text += length.len() + bytes.len();
             }
             enc => enc.encode(&mut dt.record_buf, val)?,
         }
     }
-    Ok(())
+    Ok(text)
 }
 
 impl MdfWriter {
@@ -499,10 +499,12 @@ impl MdfWriter {
         for (i, channel) in channels.iter().enumerate() {
             encoders.push(ChannelEncoder::new(channel, i, record_id_len)?);
         }
-        let is_vlsd = |channel: &ChannelBlock| channel.channel_type == 1;
         let ids = self.cg_channel_ids.get(cg_id).map(Vec::as_slice).unwrap_or_default();
-        let vlsd_channel_ids = (channels.iter().enumerate())
-            .map(|(i, channel)| if is_vlsd(channel) { ids.get(i).cloned() } else { None })
+        let signals = (channels.iter().enumerate())
+            .map(|(i, channel)| {
+                let position = ids.get(i).and_then(|id| self.get_block_position(id));
+                (channel.channel_type == 1).then(|| SignalStream::new(position))
+            })
             .collect();
 
         let data_bytes = u32::try_from(record_bytes).map_err(|_| {
@@ -515,9 +517,7 @@ impl MdfWriter {
                 channels: channels.to_vec(),
                 record_buf: vec![0u8; block.record_size],
                 encoders,
-                vlsd_payloads: channels.iter().map(|c| is_vlsd(c).then(Vec::new)).collect(),
-                vlsd_marks: vec![0; channels.iter().filter(|c| is_vlsd(c)).count()],
-                vlsd_channel_ids,
+                signals,
                 ..block
             },
         );
@@ -546,27 +546,23 @@ impl MdfWriter {
         self.update_block_u32(cg_id, 100, invalidation_bytes)?;
         self.started_groups.insert(cg_id.to_string(), data_bytes);
         Ok(OpenDataBlock {
-            dg_position,
             cg_position,
             start_pos: position,
             record_size: record_id_len as usize + data_bytes as usize + invalidation_bytes as usize,
             record_count: 0,
             total_record_count: 0,
             channels: Vec::new(),
-            dt_positions: vec![position],
-            dt_offsets: vec![0],
-            published: Published {
+            data: BlockChain {
+                positions: vec![position],
+                offsets: vec![0],
                 listed: 1,
-                last_list: None,
-                unlinked: None,
                 reachable: 1,
-                records: 0,
+                ..BlockChain::new(dg_position + DG_DATA_LINK)
             },
+            published_records: 0,
             record_buf: Vec::new(),
             encoders: Vec::new(),
-            vlsd_payloads: Vec::new(),
-            vlsd_marks: Vec::new(),
-            vlsd_channel_ids: Vec::new(),
+            signals: Vec::new(),
         })
     }
 
@@ -687,21 +683,28 @@ impl MdfWriter {
         cg_id: &str,
         values: &[T],
         check: fn(&OpenDataBlock) -> Result<(), MdfError>,
-        encode: fn(&mut OpenDataBlock, &[T]) -> Result<(), MdfError>,
+        encode: fn(&mut OpenDataBlock, &[T]) -> Result<usize, MdfError>,
     ) -> Result<(), MdfError> {
         // One lookup: this runs for every record.
         let mut dt = typed(cg_id, self.open_dts.get_mut(cg_id))?;
         dt.check_count(values.len())?;
         check(dt)?;
         // Encode first: a refused record must not start a new block.
-        encode(dt, values)?;
-        if dt.room_at(self.offset) == 0 {
-            self.with_dt(cg_id, Self::split_dt_block)?;
+        let text = encode(dt, values)?;
+        if dt.room_at(self.offset) == 0 || text_is_due(self.pending_text, text) {
+            self.with_dt(cg_id, |writer, dt| writer.split_dt_block(dt, text))?;
             dt = self.open_dts.get_mut(cg_id).expect("found above");
         }
-        self.file.write_at(self.offset, &dt.record_buf)?;
+        if let Err(e) = self.file.write_at(self.offset, &dt.record_buf) {
+            dt.drop_text();
+            return Err(e.into());
+        }
         self.offset += dt.record_buf.len() as u64;
         dt.record_count += 1;
+        if text > 0 {
+            dt.keep_text();
+            self.pending_text += text;
+        }
         self.flush_if_due()
     }
 
@@ -737,7 +740,7 @@ impl MdfWriter {
             }
             let count = dt.room_at(offset).min(records.len() / size);
             if count == 0 {
-                self.with_dt(cg_id, Self::split_dt_block)?;
+                self.with_dt(cg_id, |writer, dt| writer.split_dt_block(dt, 0))?;
                 continue;
             }
             let (now, rest) = records.split_at(count * size);
@@ -811,7 +814,7 @@ impl MdfWriter {
         cg_id: &str,
         records: impl IntoIterator<Item = &'a [T]>,
         check: impl Fn(&OpenDataBlock) -> Result<(), MdfError>,
-        encode: fn(&mut OpenDataBlock, &[T]) -> Result<(), MdfError>,
+        encode: fn(&mut OpenDataBlock, &[T]) -> Result<usize, MdfError>,
     ) -> Result<(), MdfError> {
         self.typed_dt(cg_id)?;
         let written = self.with_dt(cg_id, |writer, dt| {
@@ -822,18 +825,25 @@ impl MdfWriter {
             let mut room = dt.room_at(writer.offset);
             let result = records.into_iter().try_for_each(|record| {
                 dt.check_count(record.len())?;
-                encode(dt, record)?;
-                if room == 0 {
+                let text = encode(dt, record)?;
+                if room == 0 || text_is_due(writer.pending_text, text) {
                     let (written, count) = (writer.write_bytes(&buffer), std::mem::take(&mut buffered));
                     buffer.clear();
-                    written?;
+                    if let Err(e) = written {
+                        dt.drop_text();
+                        return Err(e);
+                    }
                     dt.record_count += count;
-                    writer.split_dt_block(dt)?;
+                    writer.split_dt_block(dt, text)?;
                     room = dt.room();
                 }
                 buffer.extend_from_slice(&dt.record_buf);
                 buffered += 1;
                 room -= 1;
+                if text > 0 {
+                    dt.keep_text();
+                    writer.pending_text += text;
+                }
                 Ok(())
             });
             // The records before a refused one are kept.
@@ -847,30 +857,42 @@ impl MdfWriter {
     /// Close the current `##DT` block of a group and start the next one.
     ///
     /// When the records are published here, or the block was only cut short by
-    /// the lists of the last publishing, the new block is listed right away: no
-    /// other block then has to follow its records. A block cut short by another
-    /// group is listed at the next publishing, together with others.
-    fn split_dt_block(&mut self, dt: &mut OpenDataBlock) -> Result<(), MdfError> {
-        let index = dt.dt_positions.len() - 1;
-        let listed = dt.published.listed;
-        if dt.record_count == 0 && (index >= listed || dt.published.last_list.is_none()) {
+    /// the last publishing, the new block is listed right away: no other block
+    /// then has to follow its records. A block cut short by another group is
+    /// listed at the next publishing, together with others.
+    ///
+    /// `text` is the size of the variable-length values of the next record,
+    /// which is encoded but not written: they are dropped after an error.
+    fn split_dt_block(&mut self, dt: &mut OpenDataBlock, text: usize) -> Result<(), MdfError> {
+        let result = self.start_dt_block(dt, text);
+        if result.is_err() {
+            dt.drop_text();
+        }
+        result
+    }
+
+    fn start_dt_block(&mut self, dt: &mut OpenDataBlock, text: usize) -> Result<(), MdfError> {
+        let index = dt.data.positions.len() - 1;
+        let listed = dt.data.listed;
+        if dt.record_count == 0 && (index >= listed || dt.data.last_list.is_none()) {
             // Replace the empty block: its header stays unused in the file.
             let (_, position) = self.write_dt_header()?;
             if index < listed {
-                self.update_link(dt.dg_position + DG_DATA_LINK, position)?;
+                self.update_link(dt.data.link, position)?;
             }
             dt.start_pos = position;
-            dt.dt_positions[index] = position;
+            dt.data.positions[index] = position;
             return Ok(());
         }
-        if index >= dt.published.reachable {
+        if index >= dt.data.reachable {
             // The length of a reachable block waits for the bytes it covers.
             self.patch_unlinked(dt.start_pos + 8, dt.block_len())?;
         }
-        let publish = self.live && (dt.room() == 0 || self.offset - self.published_at >= MAX_DT_BLOCK_SIZE as u64);
+        let grown = self.offset - self.published_at >= MAX_DT_BLOCK_SIZE as u64;
+        let publish = self.live && (dt.room() == 0 || grown || text_is_due(self.pending_text, text));
         let end = dt.start_pos + dt.block_len();
-        let after_lists = end < self.offset && self.appended_lists == (end..self.offset);
-        let started = self.start_next_block(dt, publish, publish || after_lists);
+        let after_publishing = end < self.offset && self.appended == (end..self.offset);
+        let started = self.start_next_block(dt, publish, publish || after_publishing);
         if publish {
             return started.and(self.publish(Some(dt), false));
         }
@@ -878,23 +900,29 @@ impl MdfWriter {
     }
 
     /// Append the next `##DT` block of a group. If it cannot be written, the
-    /// current one stays the current one.
-    fn start_next_block(&mut self, dt: &mut OpenDataBlock, list_others: bool, list: bool) -> Result<(), MdfError> {
-        if list_others {
-            self.list_open_blocks()?;
+    /// current one stays the current one. With `others`, everything that has to
+    /// be written before a publishing goes first.
+    fn start_next_block(&mut self, dt: &mut OpenDataBlock, others: bool, list: bool) -> Result<(), MdfError> {
+        if others {
+            self.write_pending()?;
+            self.write_text(dt)?;
         }
         let data_end = dt.data_len();
-        let list = if list { Some(self.write_list(dt, true)?) } else { None };
+        let list = if list {
+            Some(self.write_list(&dt.data, Some(data_end))?)
+        } else {
+            None
+        };
         let (_, position) = self.write_dt_header()?;
         if let Some(list) = list {
-            self.append_to_chain(dt, list)?;
-            dt.published.listed = dt.dt_positions.len() + 1;
+            self.append_to_chain(&mut dt.data, list)?;
+            dt.data.listed = dt.data.positions.len() + 1;
         }
         dt.total_record_count += dt.record_count;
         dt.record_count = 0;
         dt.start_pos = position;
-        dt.dt_positions.push(position);
-        dt.dt_offsets.push(data_end);
+        dt.data.positions.push(position);
+        dt.data.offsets.push(data_end);
         Ok(())
     }
 
@@ -921,7 +949,7 @@ impl MdfWriter {
             while row < rows {
                 let count = dt.room_at(writer.offset).min(rows - row);
                 if count == 0 {
-                    writer.split_dt_block(dt)?;
+                    writer.split_dt_block(dt, 0)?;
                     continue;
                 }
                 // Bytes between the channels stay zero: every chunk sets the
@@ -960,6 +988,8 @@ impl MdfWriter {
     /// After an error the group takes no more records;
     /// [`finalize`](Self::finalize), or another call, tries again.
     pub fn finish_data_block(&mut self, cg_id: &str) -> Result<(), MdfError> {
+        // Values that the caller writes are readable before their records.
+        self.publish_signal_streams()?;
         let (key, mut dt) = (self.open_dts.remove_entry(cg_id))
             .or_else(|| self.unfinished_dts.remove_entry(cg_id))
             .ok_or_else(|| not_open(cg_id))?;
@@ -978,13 +1008,13 @@ impl MdfWriter {
 
     fn finish_block(&mut self, dt: &mut OpenDataBlock) -> Result<(), MdfError> {
         // Blocks can only be empty after an error.
-        let count = dt.dt_positions.len();
+        let count = dt.data.positions.len();
         let mut used: Vec<usize> = (0..count).filter(|&i| dt.length_of(i) > HEADER_LEN as u64).collect();
         if used.is_empty() {
             used.push(0);
         }
-        let positions: Vec<u64> = used.iter().map(|&i| dt.dt_positions[i]).collect();
-        let offsets: Vec<u64> = used.iter().map(|&i| dt.dt_offsets[i]).collect();
+        let positions: Vec<u64> = used.iter().map(|&i| dt.data.positions[i]).collect();
+        let offsets: Vec<u64> = used.iter().map(|&i| dt.data.offsets[i]).collect();
         // One list of all blocks replaces the chain written so far.
         let data = if let [only] = positions[..] {
             only
@@ -1005,27 +1035,30 @@ impl MdfWriter {
             self.write_block_with_id(&list.to_bytes()?, &dl_id)?
         };
         let mut signal_links = Vec::new();
-        for (payload, cn_id) in dt.vlsd_payloads.iter().zip(&dt.vlsd_channel_ids) {
-            if let (Some(payload), Some(cn_id)) = (payload, cn_id) {
-                let sd_id = self.next_id("sd");
-                self.write_signal_block(payload, &sd_id)?;
-                signal_links.push((cn_id, sd_id));
-            }
+        for stream in dt.signals.iter_mut().flatten() {
+            signal_links.extend(self.complete_signal(stream)?);
         }
 
         // Everything is written: now it can be linked and counted.
         if self.live {
             self.file.flush()?;
         }
-        for (cn_id, sd_id) in signal_links {
-            self.update_block_link(cn_id, CN_DATA_LINK, &sd_id)?;
+        for (link, address) in signal_links {
+            self.update_link(link, address)?;
         }
         self.patch_lengths(dt, count)?;
         if count > 1 {
-            self.update_link(dt.dg_position + DG_DATA_LINK, data)?;
+            self.update_link(dt.data.link, data)?;
         }
         self.update_link(dt.cg_position + CG_CYCLE_COUNT, dt.records())
     }
+}
+
+/// Whether the variable-length values must be written out before `text` bytes
+/// of the next record join them. What is pending is at most this much, or the
+/// values of one record.
+pub(super) fn text_is_due(pending: usize, text: usize) -> bool {
+    pending > 0 && pending + text > MAX_DT_BLOCK_SIZE - HEADER_LEN
 }
 
 fn opened<'a>(cg_id: &str, dt: Option<&'a mut OpenDataBlock>) -> Result<&'a mut OpenDataBlock, MdfError> {

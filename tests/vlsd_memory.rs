@@ -2,12 +2,13 @@
 //! record in memory: `RawChannel::records()` is lazy, and `cut_mdf_by_time`
 //! resolves each record's payload as it copies the record.
 //!
-//! (The writer `cut` writes through buffers the output's ##SD stream by
-//! design; the budget below allows for that buffer.)
+//! (`cut` buffers the output's ##SD stream by design; the budget below allows
+//! for that buffer.)
 //!
-//! A counting global allocator measures the peak heap growth of each call
-//! (this test binary holds a single test, so nothing else allocates
-//! concurrently).
+//! Writing variable-length values must not hold them all in memory either.
+//!
+//! A counting global allocator measures the peak heap growth of each call. The
+//! tests take turns, so nothing else allocates concurrently.
 
 #![allow(unsafe_code)] // the counting allocator
 
@@ -16,6 +17,7 @@ mod common;
 use common::tmp;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use mf4_rs::DataType;
 use mf4_rs::MdfError;
@@ -46,6 +48,8 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+static TURN: Mutex<()> = Mutex::new(());
 
 /// Run `f` and return its result with the peak heap growth it caused.
 fn peak_growth<T>(f: impl FnOnce() -> T) -> (T, usize) {
@@ -98,6 +102,7 @@ fn vlsd_file(path: &str) {
 
 #[test]
 fn vlsd_record_reads_do_not_hold_every_record_in_memory() -> Result<(), MdfError> {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let path = tmp("vlsd_memory.mf4");
     vlsd_file(&path);
     // One `Result<&[u8], MdfError>` per record would be ~56 bytes each.
@@ -129,8 +134,8 @@ fn vlsd_record_reads_do_not_hold_every_record_in_memory() -> Result<(), MdfError
     let (cut, growth) = peak_growth(|| mf4_rs::cut_mdf_by_time(&path, &out, 0.0, RECORDS as f64));
     cut?;
     eprintln!("cut_mdf_by_time: peak heap growth {growth} bytes");
-    // The *writer* keeps the output's whole ##SD stream in memory until the
-    // data block is finished (by design, so the ##DT block stays contiguous):
+    // `cut` keeps the output's whole ##SD stream in memory until the records
+    // are copied (by design, so the ##DT block stays contiguous):
     // allow that buffer (with Vec growth slack) plus the 1 MiB file buffer,
     // but not a per-record list on the reading side as well.
     let sd_stream: usize = (0..RECORDS).map(|i| 4 + format!("m{}", i % 10).len()).sum();
@@ -146,4 +151,43 @@ fn vlsd_record_reads_do_not_hold_every_record_in_memory() -> Result<(), MdfError
         Some(DecodedValue::String(format!("m{}", (RECORDS - 1) % 10)))
     );
     Ok(())
+}
+
+#[test]
+fn a_long_text_recording_does_not_grow_the_writer() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let text = "x".repeat(1000);
+    // Three groups with two texts each, and one whose values the caller writes.
+    let write = |rows: usize| {
+        let mut w = MdfWriter::new(&tmp("text_growth.mf4")).unwrap();
+        w.init_mdf_file().unwrap();
+        let groups = [0; 3].map(|_| {
+            let g = w.add_channel_group(None).unwrap();
+            w.add_string_channel(&g, "a").unwrap();
+            w.add_string_channel(&g, "b").unwrap();
+            g
+        });
+        let raw = w.add_channel_group(None).unwrap();
+        let c = w.add_string_channel(&raw, "c").unwrap();
+        groups.iter().for_each(|g| w.start_data_block(g).unwrap());
+        w.start_data_block_for_cg_raw(&raw, 0, 8, 0).unwrap();
+        w.start_signal_data_block(&c).unwrap();
+        let record = [0; 2].map(|_| DecodedValue::String(text.clone()));
+        // Taking turns costs a block each time, whose address is kept.
+        for turn in 0..rows / 100 {
+            for g in &groups {
+                (0..100).for_each(|_| w.write_record(g, &record).unwrap());
+            }
+            for i in 0..100 {
+                w.write_signal_data(&c, text.as_bytes()).unwrap();
+                let offset = (turn * 100 + i) as u64 * 1004;
+                w.write_raw_record(&raw, &offset.to_le_bytes()).unwrap();
+            }
+        }
+        w.finalize().unwrap();
+    };
+    let ((), short) = peak_growth(|| write(2_000));
+    let ((), long) = peak_growth(|| write(16_000));
+    eprintln!("writing 14 MB / 112 MB of text: peak heap growth {short} / {long} bytes");
+    assert!(long < 12 << 20, "writing 112 MB of text grew the heap by {long} bytes");
 }

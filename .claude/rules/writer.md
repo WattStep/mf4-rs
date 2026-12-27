@@ -30,13 +30,16 @@ paths:
 
 A reader, or a crash, may come at any instant: nothing in the file may refer to bytes that are not in it.
 
-- `publish` writes the missing `##DL` blocks, flushes, then patches lengths, links and `cg_cycle_count` in that order, and flushes again. It runs when a full block is split, when a split finds 4 MB written since the last time (alternating groups never fill a block), and in `flush`
+- `publish` writes the pending text (`##SD`) and the missing `##DL` blocks, flushes, then patches the links of the text, the lengths, the links of the records and `cg_cycle_count` in that order, and flushes again. It runs when a full block is split, when a split finds 4 MB written since the last time (alternating groups never fill a block), when 4 MB of text are pending, and in `flush`
 - `patch` (`update_link`, `update_block_*`) empties the buffer first when the patched bytes are already in the file. `patch_unlinked` does not: only for blocks nothing in the file links yet. With `patch` there, alternating groups would cost a file write per record
-- The live block list is a chain of small `##DL` blocks with explicit offsets. A block started by a publishing split is listed before its header is written, so flushing one group appends no blocks. A block started because another group wrote is listed later, together with others. `Published` tracks what is listed and what is reachable; the length of a reachable block changes only in `publish`. `finish_data_block` replaces the chain by one list and leaves it as unused bytes
+- The live block list is a chain of small `##DL` blocks with explicit offsets. A block started by a publishing split is listed before its header is written, so flushing one group appends no blocks. A block started because another group wrote is listed later, together with others. `BlockChain` tracks what is listed and what is reachable, for the `##DT` blocks of a group and the `##SD` blocks of a channel alike; the length of a reachable block changes only in `publish`. `finish_data_block` replaces the chain by one list and leaves it as unused bytes
 - `live` is off for `from_file` (cut, merge): their output has no such blocks
 - The file is `UnFinMF ` with flag bit 0 only until the last patch of `finalize`. Never set bits 2 and 4: asammdf does not return from rebuilding a list that is already a chain
 - A new write path must end with `flush_if_due`. `Instant` panics on `wasm32-unknown-unknown`, so the timer is not compiled there
-- `split_dt_block` runs between encoding a record and writing it: what publishing writes must not include that record
+- `split_dt_block` runs between encoding a record and writing it. The text of that record is in `SignalStream::pending`, but only `kept` bytes may be written: `keep_text` after the record is written, `drop_text` after any error in between
+- `pending_text` counts the kept text of all streams together, so memory is bounded for any number of channels. An `##SD` block ends the current `##DT`, so all text is written at once, where a new `##DT` starts anyway; never write it out in `split_dt_block` without publishing, or alternating groups get an `##SD` per record
+- `write_signal_data` (raw records) writes full blocks but does not publish: the entry of a record may come after the record. A caller who flushes should write the entry first
+- `write_signal_stream` is for cut and merge, which have the whole stream in memory
 
 ## Building blocks
 

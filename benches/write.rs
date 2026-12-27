@@ -622,6 +622,44 @@ fn bench_chunked_vs_single_1m() -> Result<(), MdfError> {
     Ok(())
 }
 
+/// A text of about 100 bytes per record.
+fn bench_write_text(n: usize) -> Result<(), MdfError> {
+    let iterations = 5;
+    let mut times = Vec::new();
+    let text = "0123456789".repeat(10);
+
+    for _ in 0..iterations {
+        let path = temp_path("wr_text");
+        cleanup(&path);
+        let mut w = MdfWriter::new(path.to_str().unwrap())?;
+        w.init_mdf_file()?;
+        let g = w.add_channel_group(Some("G"))?;
+        w.add_time_channel(&g, "Time")?;
+        w.add_string_channel(&g, "Text")?;
+        w.start_data_block(&g)?;
+        let mut record = [DecodedValue::Float(0.0), DecodedValue::String(text.clone())];
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            record[0] = DecodedValue::Float(i as f64 * 0.001);
+            w.write_record(&g, &record)?;
+        }
+        w.finalize()?;
+        times.push(start.elapsed());
+        cleanup(&path);
+    }
+
+    times.sort();
+    let median = times[iterations / 2];
+    eprintln!(
+        "bench_write_text_{}k: median={:.4}s ({:.1}M records/s, {:.0} MB/s)",
+        n / 1000,
+        median.as_secs_f64(),
+        n as f64 / median.as_secs_f64() / 1_000_000.0,
+        (n * 120) as f64 / median.as_secs_f64() / 1_048_576.0,
+    );
+    Ok(())
+}
+
 /// Two groups that take turns record by record: every record starts a block.
 fn bench_alternating_groups_400k() -> Result<(), MdfError> {
     let n = 400_000usize;
@@ -676,6 +714,8 @@ fn main() -> Result<(), MdfError> {
     bench_write_columns_f64_1m()?;
     bench_write_columns_mixed_1m()?;
     bench_alternating_groups_400k()?;
+    bench_write_text(10_000)?;
+    bench_write_text(1_000_000)?;
     bench_chunked_vs_single_1m()?;
     Ok(())
 }
