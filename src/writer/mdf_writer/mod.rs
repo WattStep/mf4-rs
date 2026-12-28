@@ -103,6 +103,11 @@ pub struct MdfWriter {
     /// Make records readable while writing. Off for the temporary files of cut
     /// and merge, which nobody reads before they are complete.
     live: bool,
+    /// Whether the caller asked for `sync` at any time. From then on, what a
+    /// link, a length or a count refers to is forced onto the physical disk
+    /// before it: otherwise a power cut could leave the new link without the
+    /// new block, and records that were safe could not be found.
+    sync_used: bool,
     /// The file's length when records were last published.
     published_at: u64,
     /// The bytes that the last publishing appended: `##SD` and `##DL` blocks.

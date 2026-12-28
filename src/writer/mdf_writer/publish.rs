@@ -29,15 +29,20 @@ impl MdfWriter {
     /// This protects the records against a crash of this program. With `sync`
     /// they are also forced onto the physical disk, against a power cut; that
     /// is much slower, and only possible for a writer that was created with a
-    /// path.
+    /// path. From then on, every full block, `finish_data_block` and `finalize`
+    /// force the data onto the disk, too, before they change what leads to it.
     ///
     /// Without this call, records become readable at every full block (4 MB of
     /// a group's records). Before `init_mdf_file` there is nothing to write.
+    /// Flush soon after the start and regularly from then on: with several
+    /// groups, [`repair_file`](crate::repair_file) often cannot tell whose the
+    /// records after the last flush are.
     ///
     /// With [`set_compression`](Self::set_compression) it waits for the
     /// compression. What is in memory becomes a block of its own, so flushing
     /// often makes the file larger.
     pub fn flush(&mut self, sync: bool) -> Result<(), MdfError> {
+        self.sync_used |= sync;
         // Groups that could not be finished have records, too.
         let finished = self.finish_unfinished();
         let mut written = Ok(());
@@ -76,6 +81,7 @@ impl MdfWriter {
                 })
             };
             self.flush_timer = seconds.map(timer).transpose()?;
+            self.sync_used |= sync && seconds.is_some();
             Ok(())
         }
         #[cfg(target_arch = "wasm32")]
@@ -115,7 +121,7 @@ impl MdfWriter {
     /// written blocks.
     pub(super) fn publish(&mut self, current: Option<&mut OpenDataBlock>, sync: bool) -> Result<(), MdfError> {
         if !self.live {
-            return self.write_out(sync);
+            return self.write_out();
         }
         self.with_unpublished(current, |writer, streams, blocks| {
             let written = writer.write_streams(streams);
@@ -123,7 +129,7 @@ impl MdfWriter {
             // from being readable.
             let mut result = written.and(writer.write_groups(blocks));
             let values_missing = streams.iter().any(|stream| stream.is_pending());
-            writer.write_out(sync)?;
+            writer.write_out()?;
             writer.published_at = writer.offset;
             if values_missing {
                 // Any raw record may refer to them.
@@ -136,8 +142,12 @@ impl MdfWriter {
                     Err(e) => result = result.and(Err(e)),
                 }
             }
-            if changed {
-                writer.write_out(sync)?;
+            // Nothing depends on these changes yet: without `sync`, the next
+            // write out may take them to the disk.
+            if changed && sync {
+                writer.write_out()?;
+            } else if changed {
+                writer.file.flush()?;
             }
             result
         })
@@ -151,7 +161,7 @@ impl MdfWriter {
         }
         self.with_unpublished(None, |writer, streams, _| {
             writer.write_streams(streams)?;
-            writer.write_out(false)?;
+            writer.write_out()?;
             writer.link_streams(streams).map(drop)
         })
     }
@@ -164,8 +174,14 @@ impl MdfWriter {
         })
     }
 
-    fn write_out(&mut self, sync: bool) -> Result<(), MdfError> {
-        Ok(if sync { self.file.sync() } else { self.file.flush() }?)
+    /// Before links change, and after the last change: write out everything,
+    /// and force it onto the physical disk if `sync` was ever asked for.
+    pub(super) fn write_out(&mut self) -> Result<(), MdfError> {
+        Ok(if self.sync_used {
+            self.file.sync()
+        } else {
+            self.file.flush()
+        }?)
     }
 
     /// Run `work` on the streams and groups with something to publish, in the
@@ -385,5 +401,159 @@ impl OpenDataBlock {
     /// Whether values of written records are not in a listed block yet.
     fn has_pending_text(&self) -> bool {
         self.signals.iter().flatten().any(SignalStream::is_pending)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{DecodedValue, Mdf, ReadOptions, repair_file};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    enum Operation {
+        Write(u64, Vec<u8>),
+        Sync,
+    }
+
+    /// Notes everything that is written and when it is forced onto the disk.
+    #[derive(Clone, Default)]
+    struct Disk(Rc<RefCell<Vec<Operation>>>);
+
+    impl io::Backend for Disk {
+        fn write_at(&mut self, position: u64, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.borrow_mut().push(Operation::Write(position, bytes.to_vec()));
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn sync(&mut self) -> std::io::Result<()> {
+            self.0.borrow_mut().push(Operation::Sync);
+            Ok(())
+        }
+    }
+
+    /// The file after a power cut behind `operations`: of what was written
+    /// since the last sync, only the writes that `kept` picks are there.
+    fn after_power_cut(operations: &[Operation], mut kept: impl FnMut() -> bool) -> Vec<u8> {
+        let synced = operations
+            .iter()
+            .rposition(|o| matches!(o, Operation::Sync))
+            .unwrap_or(0);
+        let mut file = Vec::new();
+        for (i, operation) in operations.iter().enumerate() {
+            if let Operation::Write(position, bytes) = operation
+                && (i < synced || kept())
+            {
+                let start = *position as usize;
+                file.resize(file.len().max(start + bytes.len()), 0);
+                file[start..start + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        file
+    }
+
+    fn write(writer: &mut MdfWriter, ids: &[String], rows: std::ops::Range<usize>) {
+        for row in rows {
+            for id in ids {
+                let mut record = vec![DecodedValue::Float(row as f64 + 1.0)];
+                if id == &ids[1] {
+                    record.push(DecodedValue::String(format!("text {row}")));
+                }
+                writer.write_record(id, &record).unwrap();
+            }
+        }
+    }
+
+    /// The records of every group, of which the first `right` must be right.
+    fn check(path: &str, right: usize) -> Vec<usize> {
+        let mdf = Mdf::from_file(path).unwrap();
+        let of = |group: usize| ReadOptions {
+            group: group.into(),
+            ..Default::default()
+        };
+        let mut counts = Vec::new();
+        for group in 0..3 {
+            let times = mdf.values("t", &of(group)).unwrap();
+            assert!(
+                times.len() >= right,
+                "group {group}: {} of {right} records",
+                times.len()
+            );
+            assert!((0..right).all(|row| times[row] == row as f64 + 1.0), "group {group}");
+            counts.push(times.len());
+        }
+        let texts = mdf.read("text", &of(1)).unwrap().values;
+        for (row, text) in texts.iter().enumerate().take(right) {
+            assert_eq!(*text, Some(DecodedValue::String(format!("text {row}"))));
+        }
+        counts
+    }
+
+    #[test]
+    fn a_power_cut_takes_no_synced_records_and_marks_no_incomplete_file() {
+        const SYNCED: usize = 12;
+        const ALL: usize = 18;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let (cut, repaired) = (path("cut.mf4"), path("repaired.mf4"));
+        let mut seed = 1u64;
+        for (compressed, by_interval) in [(false, false), (true, false), (false, true)] {
+            let disk = Disk::default();
+            let mut writer = MdfWriter::with_backend(disk.clone());
+            writer.init_mdf_file().unwrap();
+            writer.set_compression(compressed).unwrap();
+            let ids: Vec<String> = (0..3)
+                .map(|group| {
+                    let id = writer.add_channel_group(None).unwrap();
+                    writer.add_time_channel(&id, "t").unwrap();
+                    if group == 1 {
+                        writer.add_string_channel(&id, "text").unwrap();
+                    }
+                    id
+                })
+                .collect();
+            for id in &ids {
+                writer.start_data_block(id).unwrap();
+            }
+            write(&mut writer, &ids, 0..SYNCED / 2);
+            writer.flush(!by_interval).unwrap();
+            if by_interval {
+                writer.set_flush_interval(Some(0.0), true).unwrap();
+            }
+            write(&mut writer, &ids, SYNCED / 2..SYNCED);
+            if by_interval {
+                writer.set_flush_interval(None, false).unwrap();
+            } else {
+                writer.flush(true).unwrap();
+            }
+            let synced = disk.0.borrow().len();
+            // Publishing without `sync`, as at every full block.
+            write(&mut writer, &ids, SYNCED..ALL - 3);
+            writer.flush(false).unwrap();
+            write(&mut writer, &ids, ALL - 3..ALL);
+            writer.finalize().unwrap();
+
+            let operations = disk.0.borrow();
+            assert!(matches!(operations.last(), Some(Operation::Sync)));
+            for end in synced..=operations.len() {
+                for round in [0, 2, 4, 7] {
+                    let file = after_power_cut(&operations[..end], || {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 33) % 8 >= round
+                    });
+                    std::fs::write(&cut, &file).unwrap();
+                    if file.starts_with(b"MDF     ") {
+                        assert_eq!(check(&cut, ALL), [ALL; 3]);
+                    } else {
+                        repair_file(&cut, &repaired).unwrap_or_else(|e| panic!("operation {end}: {e}"));
+                        check(&repaired, SYNCED);
+                    }
+                }
+            }
+        }
     }
 }

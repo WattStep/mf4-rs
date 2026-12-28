@@ -1196,7 +1196,7 @@ impl MdfWriter {
 
         // Everything is written: now it can be linked and counted.
         if self.live {
-            self.file.flush()?;
+            self.write_out()?;
         }
         for (link, address) in signal_links {
             self.update_link(link, address)?;

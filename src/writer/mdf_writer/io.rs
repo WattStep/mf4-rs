@@ -270,12 +270,13 @@ impl MdfWriter {
         })
     }
 
-    fn with_backend(file: impl Backend + 'static) -> Self {
+    pub(super) fn with_backend(file: impl Backend + 'static) -> Self {
         MdfWriter {
             file: Box::new(file),
             offset: 0,
             tail: None,
             live: true,
+            sync_used: false,
             published_at: 0,
             appended: 0..0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -371,6 +372,9 @@ impl MdfWriter {
         match tail.reachable {
             // The records are written out first, and counted last.
             Some(group) => {
+                if self.sync_used {
+                    self.write_out()?;
+                }
                 self.update_link(tail.position + 8, length)?;
                 let records = group.before + (length - HEADER_LEN as u64) / group.record_size;
                 self.update_link(group.cg_position + CG_CYCLE_COUNT, records)?;
@@ -474,13 +478,21 @@ impl MdfWriter {
     /// [`finish_data_block`](Self::finish_data_block) does, and writes out
     /// everything. Only then is the file marked as complete: after an error it
     /// stays marked as unfinalized.
+    ///
+    /// If `sync` was used in [`flush`](Self::flush) or
+    /// [`set_flush_interval`](Self::set_flush_interval), everything is forced
+    /// onto the physical disk before the file is marked, and the mark after it:
+    /// a power cut cannot leave a file that is marked but incomplete.
     pub fn finalize(mut self) -> Result<(), MdfError> {
         let finished = self.finish_open_blocks();
-        self.file.flush()?;
+        self.write_out()?;
         finished?;
         if let Some(position) = self.get_block_position("id_block") {
             // All at once, and the last bytes of the file to change.
             self.patch(position, &IdentificationBlock::default().to_bytes()?)?;
+        }
+        if self.sync_used {
+            self.write_out()?;
         }
         Ok(self.file.close()?)
     }

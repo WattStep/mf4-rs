@@ -166,7 +166,7 @@ impl MdfWriter {
             .ok_or_else(|| MdfError::InvalidArgument("no open signal data block for this channel".into()))?;
         let result = self.complete_signal(&mut stream).and_then(|link| {
             if self.live {
-                self.file.flush()?;
+                self.write_out()?;
             }
             link.map_or(Ok(()), |(link, address)| self.update_link(link, address))
         });
