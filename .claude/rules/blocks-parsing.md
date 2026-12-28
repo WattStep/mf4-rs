@@ -51,7 +51,17 @@ MDF supports per-channel invalidation bits appended after the data portion of ea
 - Otherwise: check bit at `pos_invalidation_bit` in the invalidation byte region
 - If the invalidation bit is set (1), the value is INVALID
 
-Many files use `record_id_len = 0`, but non-zero ids must be handled (several channel groups sharing one data group). `Mdf`, `MdfIndex`, cut and merge refuse such unsorted groups; only `to_column_oriented` reads them.
+Many files use `record_id_len = 0`, but non-zero ids must be handled (several channel groups sharing one data group). See "Unsorted data groups".
+
+### Unsorted data groups
+
+`parsing/interleaved.rs`: `Framing` + `Scan` tell the records apart (also for `to_column_oriented`). `Interleaved` is the result of one pass over the data group: records and bytes per channel group, and every 1 MB a `Mark` (position + bytes of each group before it), from which later reads start. `RawDataGroup::places` makes it on the first read; `MdfIndex::from_file` at build, once per data group (`MdfIndex.unsorted`, `UnsortedData`), and `link_unsorted` gives each group its `Arc` after loading. `RecordSections::mixed` hides all this from the decoders: runs are collected copies of one group's records.
+
+- `read_many` takes the one-pass path of `together.rs` for unsorted groups too
+- Texts: `cn_data` points to a `##CG` with flag bit 0 (`text_group`); the record's offset is a position in the stream of that group's `[u32 length][bytes]` entries without their ids. Such groups are not listed (`groups_of_channels`)
+- A record the stream does not hold whole ends the pass (a cut-off file); an unknown or duplicate id is an error. The converter refuses a cut-off stream instead
+- An `IndexedChannelGroup` of an unsorted data group is saved without `data_blocks`, on purpose: older versions then refuse the index. `Serialize` is written by hand for this; it names every field
+- Refused (`interleaved::not_in_index`, `copy::groups`): index builds other than `from_file`, URL and fragment reads of such an index, `byte_ranges`, cut, merge, `RawDataGroup::data_blocks`, `RawChannel::records`
 
 ## VLSD
 

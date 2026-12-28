@@ -154,10 +154,7 @@ impl MdfFile {
                     raw_channels,
                 });
             }
-            data_groups.push(RawDataGroup {
-                block: data_group_block,
-                channel_groups: raw_channel_groups,
-            });
+            data_groups.push(RawDataGroup::new(data_group_block, raw_channel_groups));
 
             dg_addr = next_dg_addr;
         }

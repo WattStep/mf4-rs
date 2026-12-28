@@ -340,11 +340,7 @@ where
         // index: every CG would be indexed against the same interleaved
         // records. Reject them with a clear error instead.
         if dg.record_id_len > 0 && cg_count > 1 {
-            return Err(MdfError::Unsupported(
-                "unsorted data groups (record IDs with multiple channel groups) \
-                 are not supported by the index"
-                    .to_string(),
-            ));
+            return Err(crate::parsing::interleaved::not_in_index());
         }
 
         dg_addr = next_dg_addr;

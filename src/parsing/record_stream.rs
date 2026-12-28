@@ -16,6 +16,7 @@ use crate::blocks::data_block::DataBlock;
 use crate::blocks::data_list_block::DataListBlock;
 use crate::blocks::dz_block::{DzBlock, HeaderListBlock, InflatedAhead, MAX_DEFLATE_RATIO};
 use crate::error::MdfError;
+use crate::parsing::interleaved::{Feed, Interleaved};
 
 /// Most records read at once from a group whose count no stored data
 /// confirms: a virtual channel stores nothing, so a file of a few hundred
@@ -178,6 +179,27 @@ impl<'a> Section<'a> {
     }
 }
 
+/// The payload of the entry at `offset` of a signal-data stream, of which
+/// `bytes` starts at `first`.
+pub(crate) fn stream_entry(bytes: &[u8], first: u64, offset: u64) -> Result<&[u8], MdfError> {
+    let at = offset.checked_sub(first).and_then(|at| usize::try_from(at).ok());
+    let Some((len, rest)) = at.and_then(|at| bytes.get(at..)).and_then(<[u8]>::split_first_chunk) else {
+        return Err(MdfError::InvalidFile(format!(
+            "VLSD entry at virtual offset {offset} is truncated: no room for its length prefix \
+             in the {}-byte signal-data stream",
+            first.saturating_add(bytes.len() as u64)
+        )));
+    };
+    let len = u32::from_le_bytes(*len);
+    rest.get(..len as usize).ok_or_else(|| {
+        MdfError::InvalidFile(format!(
+            "VLSD entry at virtual offset {offset} declares length {len} which runs past the end \
+             of the {}-byte signal-data stream",
+            first.saturating_add(bytes.len() as u64)
+        ))
+    })
+}
+
 /// Bytes of records with separate invalidation bytes that are joined at once.
 const JOINED_AT_ONCE: usize = 1 << 18;
 
@@ -214,6 +236,9 @@ pub(crate) struct RecordSections<'a> {
     /// each record, stored apart from the data bytes. Every record passed on
     /// is the data bytes followed by these bytes, as in a `##DT` record.
     invalidation: Option<Box<RecordSections<'a>>>,
+    /// The sections also hold records of other groups: where those of this
+    /// one are.
+    mixed: Option<(Arc<Interleaved>, usize)>,
 }
 
 impl<'a> RecordSections<'a> {
@@ -243,7 +268,33 @@ impl<'a> RecordSections<'a> {
             record_size,
             records,
             invalidation: None,
+            mixed: None,
         }
+    }
+
+    /// The records of the group at `position` of an unsorted data group with
+    /// `blocks`. `record_size` includes the record id.
+    pub(crate) fn mixed(
+        blocks: Vec<Section<'a>>,
+        record_size: usize,
+        places: Arc<Interleaved>,
+        position: usize,
+    ) -> Result<Self, MdfError> {
+        let mut sections = Self::new(blocks, record_size);
+        sections.records = places.group(position)?.records;
+        sections.mixed = Some((places, position));
+        Ok(sections)
+    }
+
+    /// The signal data in the text group at `position` of the same data group
+    /// as these [`mixed`](Self::mixed) records: see [`Interleaved::entries`].
+    pub(crate) fn entries(&self, position: usize, range: (u64, u64)) -> Result<(u64, Vec<u8>), MdfError> {
+        let Some((places, _)) = &self.mixed else {
+            return Err(MdfError::InvalidFile(
+                "internal error: not an unsorted data group".to_string(),
+            ));
+        };
+        places.entries(position, range, |from, to, f| self.for_each_span(1, from, to, f))
     }
 
     /// Records whose data bytes come from `self` and whose invalidation
@@ -267,6 +318,20 @@ impl<'a> RecordSections<'a> {
             record_size: self.record_size,
             records: self.records,
             invalidation: None,
+            mixed: self.mixed.clone(),
+        }
+    }
+
+    /// Whether the sections also hold records of other groups.
+    pub(crate) fn is_mixed(&self) -> bool {
+        self.mixed.is_some()
+    }
+
+    /// Length of all sections together.
+    pub(crate) fn bytes(&self) -> u64 {
+        match (self.starts.last(), self.sections.last()) {
+            (Some(start), Some(section)) => start.saturating_add(section.len()),
+            _ => 0,
         }
     }
 
@@ -342,7 +407,25 @@ impl<'a> RecordSections<'a> {
             }
             return Ok(());
         }
-        let rs = self.record_size;
+        if let Some((places, position)) = &self.mixed {
+            let read = |from, to, f: Feed<'_>| self.for_each_span(1, from, to, f);
+            return places.for_each_run(*position, (start, end), read, f);
+        }
+        self.for_each_span(self.record_size, start, end, f)
+    }
+
+    /// The bytes of the records `[start, end)` of `rs` bytes, of which the
+    /// stream must have as many.
+    pub(crate) fn for_each_span(
+        &self,
+        rs: usize,
+        start: u64,
+        end: u64,
+        mut f: impl FnMut(&[u8]) -> Result<(), MdfError>,
+    ) -> Result<(), MdfError> {
+        if start >= end {
+            return Ok(());
+        }
         let mut pos = start * rs as u64;
         let end_pos = end * rs as u64;
         // Last section starting at or before `pos` (sections are non-empty).

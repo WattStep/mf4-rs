@@ -39,6 +39,7 @@ impl<'a> RawChannel {
         channel_group: &'a RawChannelGroup,
         mmap: &'a [u8],
     ) -> Result<Box<dyn Iterator<Item = Result<&'a [u8], MdfError>> + 'a>, MdfError> {
+        data_group.refuse_unsorted("RawChannel::records")?;
         // VLSD: follow each record's offset into the SD stream, one record
         // at a time (nothing is collected up front).
         if self.block.channel_type == 1 && self.block.data != 0 {

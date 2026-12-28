@@ -28,6 +28,10 @@ pub struct ChannelGroupBlock {
     pub master_cg_addr: u64,
 }
 
+/// `cg_flags` bit 0: the records are texts or bytes of variable length, to
+/// which a channel of another group of the (unsorted) data group refers.
+pub const CG_FLAG_VLSD: u16 = 1;
+
 /// Channel-group flag (MDF 4.2): the master channel is in the channel group
 /// referenced by [`ChannelGroupBlock::master_cg_addr`].
 pub const CG_FLAG_REMOTE_MASTER: u16 = 1 << 3;

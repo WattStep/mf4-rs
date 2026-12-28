@@ -4,7 +4,7 @@
 #[cfg(any(feature = "http", not(target_arch = "wasm32")))]
 use super::Source;
 use super::check_block_sizes;
-use super::{DataBlockInfo, IndexedChannel, IndexedChannelGroup, MdfIndex, RecordLayout};
+use super::{DataBlockInfo, IndexedChannel, IndexedChannelGroup, MdfIndex, RecordLayout, UnsortedData, UnsortedGroup};
 use crate::api::mdf::Mdf;
 use crate::attachment::IndexedAttachment;
 use crate::blocks::channel_block::ChannelBlock;
@@ -18,8 +18,11 @@ use crate::error::MdfError;
 use crate::io::{BorrowedSliceReader, BoundedReader, ByteRangeReader, is_gap};
 #[cfg(feature = "http")]
 use crate::io::{CachingRangeReader, HttpRangeReader};
+use crate::parsing::interleaved::Interleaved;
+use crate::parsing::raw_data_group::RawDataGroup;
 use crate::types::SourceInfo;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The data blocks of a channel group, as found by the index build.
 #[derive(Default)]
@@ -27,6 +30,7 @@ struct GroupData {
     data_blocks: Vec<DataBlockInfo>,
     list_data: bool,
     invalidation_blocks: Vec<DataBlockInfo>,
+    unsorted: Option<UnsortedGroup>,
 }
 
 impl GroupData {
@@ -78,6 +82,7 @@ struct IndexParts {
     /// (own `##CG` address, remote master `##CG` address) per group.
     cg_links: Vec<(u64, u64)>,
     memory: CopyBudget,
+    unsorted: Vec<Arc<UnsortedData>>,
 }
 
 impl IndexParts {
@@ -88,6 +93,7 @@ impl IndexParts {
             sources: SourceTable::default(),
             cg_links: Vec::new(),
             memory,
+            unsorted: Vec::new(),
         }
     }
 
@@ -104,9 +110,10 @@ impl IndexParts {
         [name, unit, comment]: [Option<String>; 3],
         source: Option<usize>,
         conversion: Option<ConversionBlock>,
+        text_group: Option<usize>,
     ) -> Result<IndexedChannel, MdfError> {
         let vlsd_data_address = (block.channel_type == 1 && block.data != 0).then_some(block.data);
-        let vlsd_data_blocks = match vlsd_data_address {
+        let vlsd_data_blocks = match vlsd_data_address.filter(|_| text_group.is_none()) {
             Some(address) => MdfIndex::extract_vlsd_data_blocks(reader, address)?,
             None => Vec::new(),
         };
@@ -127,7 +134,21 @@ impl IndexParts {
             conversion_addr: block.conversion_addr,
             vlsd_data_address,
             vlsd_data_blocks,
+            text_group,
         })
+    }
+
+    /// Find the records of each channel group of the unsorted data group `dg`,
+    /// for which all of its data is read. Returns its position in the index.
+    fn unsorted_data(&mut self, reader: &mut BorrowedSliceReader<'_>, dg: &RawDataGroup) -> Result<usize, MdfError> {
+        let data = MdfIndex::extract_data_blocks_via_reader(reader, dg.block.data_block_addr, None, 0)?;
+        self.check_blocks(&data.data_blocks)?;
+        let places = dg.places(&dg.storage(reader.data)?.0)?;
+        self.unsorted.push(Arc::new(UnsortedData {
+            blocks: data.data_blocks,
+            places: Interleaved::clone(&places),
+        }));
+        Ok(self.unsorted.len() - 1)
     }
 
     fn add_group(
@@ -157,6 +178,8 @@ impl IndexParts {
             master_group: None,
             list_data: data.list_data,
             invalidation_blocks: data.invalidation_blocks,
+            unsorted_data: data.unsorted.and_then(|u| self.unsorted.get(u.data)).cloned(),
+            unsorted: data.unsorted,
         };
         if !MdfIndex::stores_records(&group) {
             // No record refers to the blocks, and `validate` refuses them.
@@ -182,6 +205,7 @@ impl IndexParts {
             attachments,
             attachment_error: attachment_error.map(|e| e.to_string()),
             sources: self.sources.sources,
+            unsorted: self.unsorted,
             source: None,
             #[cfg(not(target_arch = "wasm32"))]
             mapping: Default::default(),
@@ -232,19 +256,11 @@ impl MdfIndex {
         // Resolved conversions to store in the index.
         let mut conversion_budget = CopyBudget::new(file_size);
 
-        for group in mdf.channel_groups() {
+        let groups = mdf.channel_groups();
+        let mut last_unsorted: Option<(&RawDataGroup, usize)> = None;
+        for group in &groups {
             let raw_cg = group.raw_channel_group();
-            // Unsorted data groups (a record-ID prefix with several channel
-            // groups sharing the same data blocks) would make every CG index
-            // the same interleaved records as if they were all its own.
             let raw_dg = group.raw_data_group();
-            if raw_dg.block.record_id_len > 0 && raw_dg.channel_groups.len() > 1 {
-                return Err(MdfError::Unsupported(
-                    "unsorted data groups (record IDs with multiple channel groups) \
-                     are not supported by the index"
-                        .to_string(),
-                ));
-            }
 
             let mmap = group.mmap();
             let reader = &mut BorrowedSliceReader { data: mmap };
@@ -270,7 +286,14 @@ impl MdfIndex {
                 let source = parts
                     .sources
                     .intern(block.source_addr, || Ok(SourceInfo::lenient(mmap, block.source_addr)))?;
-                channels.push(parts.channel(reader, block, texts, source, conversion)?);
+                channels.push(parts.channel(
+                    reader,
+                    block,
+                    texts,
+                    source,
+                    conversion,
+                    raw_dg.text_group(block.data),
+                )?);
             }
 
             let texts = [group.name()?, group.comment()?];
@@ -279,7 +302,22 @@ impl MdfIndex {
             let source = parts
                 .sources
                 .intern(source_addr, || Ok(SourceInfo::lenient(mmap, source_addr)))?;
-            let data = MdfIndex::extract_data_blocks_via_reader(reader, raw_dg.block.data_block_addr, None, 0)?;
+            let data = match raw_dg.is_unsorted() {
+                false => MdfIndex::extract_data_blocks_via_reader(reader, raw_dg.block.data_block_addr, None, 0)?,
+                true => {
+                    // Its channel groups follow each other: find their records once.
+                    let data = match &last_unsorted {
+                        Some((dg, data)) if std::ptr::eq(*dg, raw_dg) => *data,
+                        _ => parts.unsorted_data(reader, raw_dg)?,
+                    };
+                    last_unsorted = Some((raw_dg, data));
+                    let position = raw_dg.position(raw_cg)?;
+                    GroupData {
+                        unsorted: Some(UnsortedGroup { data, position }),
+                        ..Default::default()
+                    }
+                }
+            };
             parts.add_group(
                 raw_cg.addr,
                 raw_dg.block.record_id_len,
@@ -316,6 +354,9 @@ impl MdfIndex {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, MdfError> {
         let file_size = data.len() as u64;
         let mdf = Mdf::from_bytes(data)?;
+        if mdf.channel_groups().iter().any(|g| g.raw_data_group().is_unsorted()) {
+            return Err(crate::parsing::interleaved::not_in_index());
+        }
         Self::build_index(mdf, file_size)
     }
 
@@ -362,7 +403,7 @@ impl MdfIndex {
                 // Conversions are deferred: only the block's location is
                 // recorded, and it is fetched and resolved on the first read.
                 let texts = [ch.name, ch.unit, ch.comment];
-                channels.push(parts.channel(reader, &ch.block, texts, source, None)?);
+                channels.push(parts.channel(reader, &ch.block, texts, source, None, None)?);
             }
 
             // The group's record layout, so equal-length ##DL / ##LD lists

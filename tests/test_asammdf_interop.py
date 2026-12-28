@@ -23,6 +23,7 @@ This script exits with code 0 on success, non-zero on failure.
 import contextlib
 import faulthandler
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -835,6 +836,105 @@ def test_mdf_400_files():
         cleanup(path)
 
 
+FRAMES = 2_000
+
+
+def logger_file(path):
+    """A file laid out like that of a CAN logger: one data group with the
+    records of three channel groups, one of which holds the data bytes of the
+    frames. The channels of a frame are members of a structure."""
+    out = bytearray(168)
+
+    def block(kind, links, data):
+        out.extend(bytes(-len(out) % 8))
+        at = len(out)
+        out.extend(struct.pack("<4s4xQQ", kind, 24 + 8 * len(links) + len(data), len(links)))
+        out.extend(struct.pack(f"<{len(links)}Q", *links) + data)
+        return at
+
+    def text(value):
+        return block(b"##TX", [], value.encode() + b"\0")
+
+    def channel(following, name, kind, sync, dtype, byte, bit, bits, members=0, data=0):
+        fields = struct.pack("<BBBBIIII", kind, sync, dtype, bit, byte, bits, 0, 0) + bytes(52)
+        return block(b"##CN", [following, members, text(name), 0, 0, data, 0, 0], fields)
+
+    def group(following, record_id, count, flags, size, name="", first=0):
+        fields = struct.pack("<QQHH4xII", record_id, count, flags, 0, size, 0)
+        return block(b"##CG", [following, first, text(name) if name else 0, 0, 0, 0], fields)
+
+    records, payload = bytearray(), 0
+    for i in range(FRAMES):
+        data = bytes((i + k) % 256 for k in range(i % 9))
+        records += struct.pack("<BdIBBQ", 1, i * 0.001, 0x100 + i % 50 | (i % 2) << 31, len(data), i % 3, payload)
+        records += struct.pack("<BI", 2, len(data)) + data
+        payload += 4 + len(data)
+        if i % 10 == 0:
+            records += struct.pack("<BdB", 3, i * 0.001, i % 64)
+
+    first = channel(0, "LIN_Frame", 0, 0, 10, 8, 0, 8, channel(0, "LIN_Frame.ID", 0, 0, 0, 8, 0, 6))
+    first = channel(first, "Timestamp", 2, 1, 4, 0, 0, 64)
+    lin = group(0, 3, FRAMES // 10, 0, 9, "LIN", first)
+    payloads = group(lin, 2, FRAMES, 1, payload - 4 * FRAMES)
+    member = channel(0, "CAN_DataFrame.DataBytes", 1, 0, 10, 14, 0, 64, data=payloads)
+    member = channel(member, "CAN_DataFrame.BusChannel", 0, 0, 0, 13, 0, 2)
+    member = channel(member, "CAN_DataFrame.DLC", 0, 0, 0, 12, 0, 4)
+    member = channel(member, "CAN_DataFrame.IDE", 0, 0, 0, 11, 7, 1)
+    member = channel(member, "CAN_DataFrame.ID", 0, 0, 0, 8, 0, 29)
+    first = channel(0, "CAN_DataFrame", 0, 0, 10, 8, 0, 112, member)
+    first = channel(first, "Timestamp", 2, 1, 4, 0, 0, 64)
+    can = group(payloads, 1, FRAMES, 0, 22, "CAN", first)
+    dg = block(b"##DG", [0, can, 0, 0], b"\1" + bytes(7))
+    history = block(b"##FH", [0, block(b"##MD", [], b"<FHcomment><TX>x</TX></FHcomment>\0")], bytes(16))
+    data = block(b"##DT", [], bytes(records))
+    struct.pack_into("<Q", out, dg + 40, data)
+    struct.pack_into("<8s8s8s4xH30xHH", out, 0, b"MDF     ", b"4.11    ", b"logger", 411, 0, 0)
+    struct.pack_into("<4s4xQQ6Q32x", out, 64, b"##HD", 104, 6, dg, history, 0, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+def same_as_asammdf(path, readers):
+    """Every channel of asammdf's reading of `path`, by group name; returns how many."""
+    count = 0
+    with contextlib.closing(AsamMDF(path)) as mdf:
+        for g, group in enumerate(mdf.groups):
+            name = group.channel_group.acq_name
+            for c, channel in enumerate(group.channels):
+                expected = mdf.get(group=g, index=c, raw=True, ignore_invalidation_bits=True)
+                for reader in readers:
+                    signal = reader.read(channel.name, group=name, raw=True)
+                    where = (name, channel.name)
+                    assert len(signal.values) == len(expected.samples), where
+                    if channel.channel_type != 2:
+                        assert np.array_equal(signal.timestamps, expected.timestamps), where
+                    if expected.samples.dtype.names:
+                        assert all(len(v) for v in signal.values), where
+                    elif expected.samples.ndim == 2:
+                        # asammdf fills up the bytes of variable length.
+                        width = expected.samples.shape[1]
+                        rows = (np.frombuffer(v.ljust(width, b"\0"), np.uint8) for v in signal.values)
+                        assert all(np.array_equal(a, b) for a, b in zip(rows, expected.samples)), where
+                    else:
+                        assert np.array_equal(signal.values, expected.samples), where
+                count += 1
+    return count
+
+
+def test_unsorted_logger_file():
+    """An unsorted file reads as asammdf reads it."""
+    path = tmp("logger")
+    try:
+        logger_file(path)
+        readers = [mf4_rs.Mdf.from_file(path), mf4_rs.MdfIndex.from_file(path)]
+        assert same_as_asammdf(path, readers) == 10
+        for reader in readers:
+            data = reader.read("CAN_DataFrame.DataBytes").values
+            assert [len(d) for d in data] == [i % 9 for i in range(FRAMES)]
+    finally:
+        cleanup(path)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--record"]:
         record_until_killed(sys.argv[2], sys.argv[3] == "1")
@@ -860,6 +960,7 @@ if __name__ == "__main__":
         ("file being written read by asammdf", test_asammdf_reads_file_being_written),
         ("file of a killed process", test_file_of_killed_process),
         ("MDF 4.00 files", test_mdf_400_files),
+        ("unsorted logger file", test_unsorted_logger_file),
         ("performance: write", test_performance_write),
         ("performance: read", test_performance_read),
     ]

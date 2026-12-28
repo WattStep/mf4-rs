@@ -272,6 +272,14 @@ every method above works on it; the array's own name is not a channel. Arrays
 the mapping does not describe (CG / DG template storage, dynamic sizes,
 nested compositions) keep reading as a single channel.
 
+**Unsorted files.** Data loggers often store the records of all channel groups
+in one stream. `Mdf` and `MdfIndex.from_file` sort them while reading, which
+takes one pass over all data: `Mdf` makes it on the first read of such data,
+`MdfIndex.from_file` while it builds the index. A channel group that only holds
+the variable-length values of another group's channel is not listed. An index
+for such a file cannot be built from a URL, a range reader or bytes, cannot read
+from a URL, and has no `byte_ranges`; `Mdf.from_url` and `Mdf.from_bytes` work.
+
 **Structures.** The members of a structure (a channel composed of other
 channels, such as `CAN_DataFrame` in bus logs) are ordinary channels right
 after it, under the names the file gives them (`CAN_DataFrame.ID`,
@@ -472,8 +480,8 @@ file into the result of a merge keeps a group apart when the first merge had to
 store its times differently, or its virtual channels. Where
 a maximum-length channel's valid length is held by another channel, reads
 return the whole field; cut and merge keep the link to that channel, a column
-does not. Members of a structure channel (a `##CN` list as composition) are not
-read or copied, only the structure itself is.
+does not. Cut and merge copy the members of a structure as separate channels;
+the column converter copies neither them nor the structure.
 
 `repair_file` lists every whole record it finds in the file, also those after
 the last `flush`, corrects lengths and record counts, and marks the file as

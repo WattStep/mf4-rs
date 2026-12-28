@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use crate::blocks::{
     common::{BlockHeader, BlockParse, bytes_from, check_stored_lengths},
     data_block::DataBlock,
@@ -7,6 +9,7 @@ use crate::blocks::{
     list_data_block::ListDataBlock,
 };
 use crate::error::MdfError;
+use crate::parsing::interleaved::{Feed, Interleaved};
 use crate::parsing::raw_channel_group::RawChannelGroup;
 use crate::parsing::record_stream::{RecordSections, Section};
 
@@ -27,8 +30,67 @@ pub(crate) enum Invalidation<'a> {
 pub struct RawDataGroup {
     pub block: DataGroupBlock,
     pub channel_groups: Vec<RawChannelGroup>,
+    /// Of an unsorted data group: where the records of each channel group
+    /// are, found on the first read.
+    places: OnceLock<Result<Arc<Interleaved>, MdfError>>,
 }
 impl RawDataGroup {
+    pub fn new(block: DataGroupBlock, channel_groups: Vec<RawChannelGroup>) -> Self {
+        RawDataGroup {
+            block,
+            channel_groups,
+            places: OnceLock::new(),
+        }
+    }
+
+    /// Whether the records of several channel groups are mixed.
+    pub(crate) fn is_unsorted(&self) -> bool {
+        self.block.record_id_len > 0 && self.channel_groups.len() > 1
+    }
+
+    /// The channel groups with their position, without those that only hold
+    /// the texts of another group's channel.
+    pub(crate) fn groups_of_channels(&self) -> impl Iterator<Item = (usize, &RawChannelGroup)> {
+        let unsorted = self.is_unsorted();
+        let groups = self.channel_groups.iter().enumerate();
+        groups.filter(move |(_, cg)| !(unsorted && cg.is_text() && cg.raw_channels.is_empty()))
+    }
+
+    /// Position of the text group at `addr`, the `data` link of a channel.
+    pub(crate) fn text_group(&self, addr: u64) -> Option<usize> {
+        let position = |cg: &RawChannelGroup| cg.addr == addr && cg.is_text();
+        self.channel_groups
+            .iter()
+            .position(position)
+            .filter(|_| self.is_unsorted())
+    }
+
+    /// Position of `cg` among the channel groups.
+    pub(crate) fn position(&self, cg: &RawChannelGroup) -> Result<usize, MdfError> {
+        let found = self.channel_groups.iter().position(|other| std::ptr::eq(other, cg));
+        found.ok_or_else(|| MdfError::InvalidArgument("the channel group is not one of this data group".to_string()))
+    }
+
+    /// Where the records of each channel group are, in an unsorted data group
+    /// with the data `blocks`.
+    pub(crate) fn places(&self, blocks: &[Section<'_>]) -> Result<Arc<Interleaved>, MdfError> {
+        let find = || {
+            let groups: Vec<_> = (self.channel_groups.iter())
+                .map(|cg| {
+                    let size = u64::from(cg.block.samples_byte_nr) + u64::from(cg.block.invalidation_bytes_nr);
+                    (cg.block.record_id, size, cg.is_text())
+                })
+                .collect();
+            let stream = RecordSections::new(blocks.to_vec(), 1);
+            let read = |from, to, f: Feed<'_>| stream.for_each_span(1, from, to, f);
+            Interleaved::locate(self.block.record_id_len, &groups, stream.bytes(), read).map(Arc::new)
+        };
+        match self.places.get_or_init(find) {
+            Ok(places) => Ok(places.clone()),
+            Err(e) => Err(e.within("unsorted data group")),
+        }
+    }
+
     /// The records of channel group `cg` (one of this data group's), read as
     /// one continuous stream across all data blocks: records split between
     /// two blocks of a `##DL` list are reassembled.
@@ -40,6 +102,10 @@ impl RawDataGroup {
         let (blocks, invalidation) = self.storage(mmap)?;
         let data_size = (self.block.record_id_len as usize).saturating_add(cg.block.samples_byte_nr as usize);
         let inval = cg.block.invalidation_bytes_nr as usize;
+        if self.is_unsorted() {
+            let (places, position) = (self.places(&blocks)?, self.position(cg)?);
+            return RecordSections::mixed(blocks, data_size.saturating_add(inval), places, position);
+        }
         Ok(match invalidation {
             Invalidation::Inline => RecordSections::new(blocks, data_size.saturating_add(inval)),
             Invalidation::None => RecordSections::new(blocks, data_size),
@@ -147,7 +213,11 @@ impl RawDataGroup {
     ///
     /// The blocks are slices of the file, so compressed (`##DZ`) data cannot
     /// be returned: it is an error here (`Mdf` / `Channel` inflate it).
+    ///
+    /// So are the blocks of an unsorted data group, which hold the records of
+    /// several channel groups.
     pub fn data_blocks<'a>(&self, mmap: &'a [u8]) -> Result<Vec<DataBlock<'a>>, MdfError> {
+        self.refuse_unsorted("data_blocks()")?;
         self.storage(mmap)?
             .0
             .iter()
@@ -163,22 +233,23 @@ impl RawDataGroup {
             .collect()
     }
 
+    /// Error if the data blocks hold records of several channel groups, which
+    /// `caller` cannot tell apart.
+    pub(crate) fn refuse_unsorted(&self, caller: &str) -> Result<(), MdfError> {
+        if !self.is_unsorted() {
+            return Ok(());
+        }
+        Err(MdfError::Unsupported(format!(
+            "{caller} does not support unsorted data groups (records of several channel groups \
+             in the same data blocks) — read them through Mdf / Channel"
+        )))
+    }
+
     /// The data blocks and where the invalidation bytes live.
     ///
     /// Compressed `##DZ` blocks (reached directly or through a `##HL` list)
     /// stand in for the block they replace; they are inflated on first use.
     pub(crate) fn storage<'a>(&self, mmap: &'a [u8]) -> Result<(Vec<Section<'a>>, Invalidation<'a>), MdfError> {
-        // Unsorted data groups interleave records of several channel groups
-        // (each prefixed by a record id). Framing them as fixed-size records
-        // of a single group silently mis-decodes the data, so refuse loudly.
-        // Metadata access (names, channels) is unaffected — only record/data
-        // access goes through here.
-        if self.block.record_id_len > 0 && self.channel_groups.len() > 1 {
-            return Err(MdfError::Unsupported(
-                "unsorted data groups (multiple channel groups per data group) are not supported".to_string(),
-            ));
-        }
-
         let mut collected_blocks = Vec::new();
         let mut invalidation = Invalidation::Inline;
 

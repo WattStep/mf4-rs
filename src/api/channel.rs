@@ -5,6 +5,7 @@ use crate::blocks::common::read_string_block;
 use crate::blocks::conversion::ConversionBlock;
 use crate::error::MdfError;
 use crate::parsing::decoder::DecodedValue;
+use crate::parsing::interleaved;
 use crate::parsing::raw_channel::RawChannel;
 use crate::parsing::raw_channel_group::RawChannelGroup;
 use crate::parsing::raw_data_group::RawDataGroup;
@@ -191,7 +192,9 @@ impl<'a> Channel<'a> {
             Records::Unstored { count, backed }
         } else {
             let sections = self.raw_data_group.record_sections(self.raw_channel_group, self.mmap)?;
-            if block.channel_type == 1 && block.data != 0 {
+            if let (1, Some(texts)) = (block.channel_type, self.raw_data_group.text_group(block.data)) {
+                Records::Texts(sections, texts)
+            } else if block.channel_type == 1 && block.data != 0 {
                 Records::Vlsd(sections, VlsdStream::new(self.mmap, block.data)?)
             } else {
                 Records::Fixed(sections)
@@ -213,7 +216,7 @@ impl<'a> Channel<'a> {
             data,
             invalidation: match &records {
                 Records::Unstored { .. } => 0,
-                Records::Fixed(sections) | Records::Vlsd(sections, _) => sections
+                Records::Fixed(sections) | Records::Vlsd(sections, _) | Records::Texts(sections, _) => sections
                     .record_length()
                     .saturating_sub(id.saturating_add(data as usize)),
             },
@@ -274,6 +277,9 @@ enum Records<'a> {
     Fixed(RecordSections<'a>),
     /// VLSD: each record holds an offset into the signal-data stream.
     Vlsd(RecordSections<'a>, VlsdStream<'a>),
+    /// The same in an unsorted data group, whose channel group at this
+    /// position holds the signal data.
+    Texts(RecordSections<'a>, usize),
 }
 
 /// A [`Channel`] ready to decode any window of its records: records located,
@@ -290,7 +296,9 @@ impl PreparedChannel<'_> {
     pub(crate) fn record_count(&self) -> u64 {
         match &self.records {
             Records::Unstored { count, .. } => *count,
-            Records::Fixed(sections) | Records::Vlsd(sections, _) => sections.record_count(),
+            Records::Fixed(sections) | Records::Vlsd(sections, _) | Records::Texts(sections, _) => {
+                sections.record_count()
+            }
         }
     }
 
@@ -319,6 +327,14 @@ impl PreparedChannel<'_> {
                 });
                 Ok(())
             })?,
+            Records::Texts(sections, texts) => {
+                let mut offsets = Vec::with_capacity(out.capacity());
+                sections.for_each(start, end, |record| {
+                    offsets.push(decoder.entry_offset(record)?);
+                    Ok(())
+                })?;
+                return interleaved::texts(decoder, &offsets, |range| sections.entries(*texts, range));
+            }
         }
         Ok(out)
     }
@@ -328,14 +344,16 @@ impl PreparedChannel<'_> {
     pub(crate) fn stored(&self) -> Option<(&RecordSections<'_>, &RecordDecoder<'_>)> {
         match &self.records {
             Records::Unstored { .. } => None,
-            Records::Fixed(sections) | Records::Vlsd(sections, _) => Some((sections, &self.decoder)),
+            Records::Fixed(sections) | Records::Vlsd(sections, _) | Records::Texts(sections, _) => {
+                Some((sections, &self.decoder))
+            }
         }
     }
 
     /// An empty column for the samples of `records` records.
     pub(crate) fn column(&self, records: u64) -> Column {
         match self.records {
-            Records::Vlsd(..) => Column::offsets(records),
+            Records::Vlsd(..) | Records::Texts(..) => Column::offsets(records),
             _ => Column::values(records),
         }
     }
@@ -351,6 +369,9 @@ impl PreparedChannel<'_> {
                     None => Ok(None),
                 })
                 .collect(),
+            (Column::Offsets(offsets), Records::Texts(sections, texts)) => {
+                interleaved::texts(&self.decoder, &offsets, |range| sections.entries(*texts, range))
+            }
             _ => Err(MdfError::InvalidFile(
                 "internal error: not a column of values".to_string(),
             )),

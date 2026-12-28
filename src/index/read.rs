@@ -491,7 +491,7 @@ impl MdfIndex {
         }
     }
 
-    /// Decode the channels of each group with compressed data, and its time
+    /// Decode the channels of each group with compressed or unsorted data, and its time
     /// axis, in one pass, as `Mdf::read_many` does: into `batch`, from where
     /// [`read_one_at`](Self::read_one_at) takes them. An error leaves the
     /// group to that, so that the channel at fault reports it.
@@ -507,7 +507,7 @@ impl MdfIndex {
         let compressed = |g: usize| {
             let group = &self.channel_groups[g];
             let mut blocks = group.data_blocks.iter().chain(&group.invalidation_blocks);
-            blocks.any(|b| b.is_compressed)
+            group.unsorted.is_some() || blocks.any(|b| b.is_compressed)
         };
         let mut members: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for &(g, c) in targets {
@@ -580,7 +580,7 @@ impl MdfIndex {
             let values = match (column, targets.get(i)) {
                 (Column::Values(values), _) => values,
                 (Column::Offsets(offsets), Some(&c)) => {
-                    Self::vlsd_entries(&group.channels[c], &decoders[i], &offsets, reader)?
+                    Self::vlsd_entries(group, &group.channels[c], &decoders[i], &offsets, reader)?
                 }
                 (Column::Times(times), _) => {
                     let key = match window {
@@ -1341,6 +1341,10 @@ impl MdfIndex {
                 "no data source attached to index; build with from_file/from_url or call set_source".to_string(),
             )
         })?;
+        #[cfg(feature = "http")]
+        if matches!(source, Source::Url(_)) && !self.unsorted.is_empty() {
+            return Err(crate::parsing::interleaved::not_in_index());
+        }
         #[cfg(not(feature = "http"))]
         {
             let Source::File(path) = source;

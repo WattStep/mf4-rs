@@ -77,6 +77,18 @@ impl MdfIndex {
         self.calculate_channel_byte_ranges_for_records(group, channel, start_record, record_count)
     }
 
+    /// The bytes of an unsorted data group hold the records of other groups too.
+    fn refuse_mixed(group: &IndexedChannelGroup) -> Result<(), MdfError> {
+        match group.unsorted {
+            Some(_) => Err(MdfError::Unsupported(
+                "byte ranges are not available for unsorted data groups (records of several channel groups in the \
+                 same data blocks)"
+                    .to_string(),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Calculate byte ranges for a regular (non-VLSD) channel for all records
     fn calculate_regular_channel_byte_ranges(
         &self,
@@ -97,6 +109,7 @@ impl MdfIndex {
         // Record structure in the data blocks: record_id + data_bytes (+
         // invalidation bytes, unless an `##LD` list stores them apart).
         Self::checked_record_size(group)?;
+        Self::refuse_mixed(group)?;
         let record_size = group.data_stream_record_size() as usize;
         let channel_offset_in_record = group.record_id_len as usize + channel.byte_offset as usize;
 
@@ -211,6 +224,7 @@ impl MdfIndex {
     #[cfg(feature = "wasm")]
     pub(crate) fn signal_ranges(&self, g: usize, c: usize, with_master: bool) -> Result<Vec<(u64, u64)>, MdfError> {
         let (group, channel) = self.group_and_channel(g, c)?;
+        Self::refuse_mixed(group)?;
         let blocks = |group: &'_ IndexedChannelGroup| {
             let all = group.data_blocks.iter().chain(&group.invalidation_blocks);
             all.map(|b| (b.file_offset, b.size)).collect::<Vec<_>>()

@@ -82,4 +82,4 @@ release the GIL during decoding.
 ## Recommended Improvements Based on Comparison
 
 1. **64-bit float default**: `add_float_channel()` writes 64-bit; the generic `add_channel` with `FloatLE` still defaults to 32 bits via `default_bits()`
-2. **Unsorted files via index**: index-based VLSD reads are now supported (string/byte-array VLSD channels resolve through `read()` / `values()`; `byte_ranges()` still refuses them). Unsorted data groups are still refused with a clear error; implementing them would unlock CANedge-style bus logs
+2. **Unsorted files via index**: index-based VLSD reads are now supported (string/byte-array VLSD channels resolve through `read()` / `values()`; `byte_ranges()` still refuses them). Unsorted data groups are read by `Mdf` and by an index built with `from_file`; URL and browser indexes, cut and merge still refuse them

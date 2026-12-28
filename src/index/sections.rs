@@ -1,11 +1,12 @@
 //! Reading a group's data blocks as one stream of records: which bytes to
 //! fetch, inflating, joining.
 
-use super::{DataBlockInfo, IndexedChannelGroup, MdfIndex};
+use super::{DataBlockInfo, IndexedChannelGroup, MdfIndex, UnsortedData};
 use crate::blocks::common::{BlockHeader, BlockParse};
 use crate::blocks::dz_block::{DzBlock, InflatedAhead};
 use crate::error::MdfError;
 use crate::io::ByteRangeReader;
+use crate::parsing::interleaved::{Feed, not_in_index};
 use crate::parsing::record_stream::{RecordCarry, confirms_records};
 
 /// Largest single read issued when coalescing adjacent data blocks (64 MiB).
@@ -523,6 +524,9 @@ impl MdfIndex {
     /// Looks only at as many blocks as that takes.
     pub(super) fn holds_records(group: &IndexedChannelGroup, count: u64) -> Result<bool, MdfError> {
         Self::checked_record_size(group)?;
+        if group.unsorted.is_some() {
+            return Ok(Self::stored_records(group)? >= count);
+        }
         let holds = |blocks: &[DataBlockInfo], size: u64| -> Result<bool, MdfError> {
             let wanted = count.saturating_mul(size);
             let mut bytes = 0u64;
@@ -543,6 +547,9 @@ impl MdfIndex {
     /// does not count.
     fn stored_records(group: &IndexedChannelGroup) -> Result<u64, MdfError> {
         Self::checked_record_size(group)?;
+        if let Some((data, position)) = group.mixed()? {
+            return Ok(data.places.group(position)?.records);
+        }
         let records = |blocks: &[DataBlockInfo], size: u64| -> Result<u64, MdfError> {
             let mut bytes = 0u64;
             for block in blocks {
@@ -571,6 +578,9 @@ impl MdfIndex {
         R: ByteRangeReader<Error = MdfError>,
         F: FnMut(&[u8]) -> Result<(), MdfError>,
     {
+        if group.unsorted.is_some() {
+            return Self::for_each_mixed_run(reader, group, (0, u64::MAX), f);
+        }
         if !group.separate_invalidation() {
             let mut records = RecordCarry::new(Self::checked_record_size(group)?);
             return Self::for_each_data_section(reader, &group.data_blocks, BlockCheck::data(group), |section| {
@@ -632,6 +642,9 @@ impl MdfIndex {
         F: FnMut(&[u8]) -> Result<(), MdfError>,
     {
         let record_size = Self::checked_record_size(group)?;
+        if group.unsorted.is_some() {
+            return Self::for_each_mixed_run(reader, group, (start, start.saturating_add(count)), f);
+        }
         if !group.separate_invalidation() {
             return Self::for_each_window_section(
                 reader,
@@ -670,6 +683,40 @@ impl MdfIndex {
         first?;
         second?;
         Self::join_records(group, &data, &bits, &mut f)
+    }
+
+    /// The records `[start, end)` of a group in an unsorted data group.
+    fn for_each_mixed_run<R: ByteRangeReader<Error = MdfError>>(
+        reader: &mut R,
+        group: &IndexedChannelGroup,
+        records: (u64, u64),
+        f: impl FnMut(&[u8]) -> Result<(), MdfError>,
+    ) -> Result<(), MdfError> {
+        let Some((data, position)) = group.mixed()? else {
+            return Ok(());
+        };
+        let read = |from, to, f: Feed<'_>| Self::for_each_mixed_span(reader, data, (from, to), f);
+        data.places.for_each_run(position, records, read, f)
+    }
+
+    /// The bytes `[from, to)` of the data blocks of an unsorted data group.
+    pub(super) fn for_each_mixed_span<R: ByteRangeReader<Error = MdfError>>(
+        reader: &mut R,
+        data: &UnsortedData,
+        (from, to): (u64, u64),
+        f: Feed<'_>,
+    ) -> Result<(), MdfError> {
+        if reader.is_probing() {
+            return Err(not_in_index());
+        }
+        let blocks = &data.blocks;
+        // The sizes were checked when the index was built or loaded.
+        let total = blocks.iter().map(Self::data_section_size).sum::<Result<u64, _>>()?;
+        if (from, to) == (0, total) {
+            // Inflates compressed blocks on several cores.
+            return Self::for_each_data_section(reader, blocks, BlockCheck::ANY, f);
+        }
+        Self::for_each_window_section(reader, blocks, 1, from, to - from, BlockCheck::ANY, f)
     }
 
     /// Join a run of data-byte records and the matching invalidation-byte
@@ -740,7 +787,7 @@ impl MdfIndex {
         let users = self
             .channel_groups
             .iter()
-            .filter(|g| g.master_group == Some(me) && !g.data_blocks.is_empty())
+            .filter(|g| g.master_group == Some(me) && !g.blocks().is_empty())
             .filter_map(|g| Self::stored_records(g).ok().map(|n| (g, n)));
         let mut most: Option<(&IndexedChannelGroup, u64)> = None;
         for user in users {
@@ -755,7 +802,7 @@ impl MdfIndex {
     }
 
     fn confirmed(&self, group: &IndexedChannelGroup, records: u64) -> bool {
-        let blocks = &group.data_blocks;
+        let blocks = group.blocks();
         // Without a file size, nothing says that the blocks exist.
         if self.file_size == 0 || blocks.iter().any(|b| b.size_in(self.file_size) < b.size) {
             return false; // The file was cut off: the length is only a claim.

@@ -97,12 +97,12 @@ pub const DEFAULT_MEMORY_BUDGET: u64 = 64 * 1024 * 1024;
 /// Default size of each sequential read from the source (4 MiB).
 pub const DEFAULT_READ_CHUNK: u64 = 4 * 1024 * 1024;
 
-/// Channel-group flag: the group stores VLSD data for another group's channel.
-const CG_FLAG_VLSD: u16 = 1;
 /// Channel-group flags: bus event / plain bus event group (a property of the
 /// source group's channel set, which a single-column group no longer has).
 const CG_FLAG_BUS_EVENTS: u16 = (1 << 1) | (1 << 2);
 pub use crate::blocks::channel_group_block::CG_FLAG_REMOTE_MASTER;
+use crate::blocks::channel_group_block::CG_FLAG_VLSD;
+use crate::parsing::interleaved::{Framing, Scan};
 const CN_FLAG_ALL_INVALID: u32 = 1;
 const CN_FLAG_INVAL_BIT_VALID: u32 = 1 << 1;
 const CN_FLAG_DEFAULT_X: u32 = 1 << 12;
@@ -953,99 +953,6 @@ fn unsupported_block(id: &str, addr: u64) -> MdfError {
 // Record streaming
 // ---------------------------------------------------------------------------
 
-/// Framing information for the records of one data group.
-struct Framing {
-    id_len: usize,
-    /// `(record id, group position in dg.groups, record bytes after the id, is VLSD storage)`
-    by_id: HashMap<u64, (usize, usize, bool)>,
-    sorted: bool,
-}
-
-impl Framing {
-    fn new(src: &Source, dg: usize) -> Result<Self, MdfError> {
-        let d = &src.dgs[dg];
-        let sorted = d.groups.len() == 1;
-        let mut by_id = HashMap::new();
-        for (pos, &g) in d.groups.iter().enumerate() {
-            let grp = &src.groups[g];
-            let size = grp.samples as usize + grp.inval_bytes as usize;
-            if !sorted
-                && by_id
-                    .insert(grp.record_id, (pos, size, grp.is_vlsd_storage()))
-                    .is_some()
-            {
-                return Err(err(format!(
-                    "duplicate record id {} in an unsorted data group",
-                    grp.record_id
-                )));
-            }
-            if sorted {
-                by_id.insert(0, (pos, size, grp.is_vlsd_storage()));
-            }
-        }
-        if !sorted && d.rec_id_len == 0 {
-            return Err(err("data group with several channel groups but no record ids"));
-        }
-        Ok(Self {
-            id_len: d.rec_id_len as usize,
-            by_id,
-            sorted,
-        })
-    }
-
-    /// Length of the record at the start of `buf` and its group position, or
-    /// `None` if `buf` does not hold a complete record yet. `avail` is the
-    /// number of bytes left in the data group counting from the start of
-    /// `buf`; a record that cannot fit in them is an error (a truncated record
-    /// or a corrupt VLSD length), so nothing is ever buffered beyond the data.
-    fn next(
-        &self,
-        buf: &[u8],
-        avail: u64,
-        kind: BlockKind,
-        dv_size: usize,
-    ) -> Result<Option<(usize, usize, usize, bool)>, MdfError> {
-        let need = |len: usize| -> Result<bool, MdfError> {
-            if len as u64 > avail {
-                return Err(err(format!(
-                    "data ends inside a record ({len}-byte record, {avail} bytes left; truncated data or corrupt record length)"
-                )));
-            }
-            Ok(buf.len() >= len)
-        };
-        if kind == BlockKind::Dv {
-            return Ok(need(dv_size)?.then_some((dv_size, 0, 0, false)));
-        }
-        if self.sorted {
-            let (pos, size, _) = self.by_id[&0];
-            let len = self.id_len + size;
-            return Ok(need(len)?.then_some((len, pos, self.id_len, false)));
-        }
-        if !need(self.id_len)? {
-            return Ok(None);
-        }
-        let id = match self.id_len {
-            1 => buf[0] as u64,
-            2 => u16_at(buf, 0) as u64,
-            4 => u32_at(buf, 0) as u64,
-            _ => u64_at(buf, 0),
-        };
-        let &(pos, size, vlsd) = self
-            .by_id
-            .get(&id)
-            .ok_or_else(|| err(format!("unknown record id {id} in unsorted data group")))?;
-        if vlsd {
-            if !need(self.id_len + 4)? {
-                return Ok(None);
-            }
-            let len = self.id_len + 4 + u32_at(buf, self.id_len) as usize;
-            return Ok(need(len)?.then_some((len, pos, self.id_len, true)));
-        }
-        let len = self.id_len + size;
-        Ok(need(len)?.then_some((len, pos, self.id_len, false)))
-    }
-}
-
 /// Stream every record of data group `dg` once, calling `f(group_position,
 /// record_without_id)` for each fixed-length record (VLSD storage records are
 /// skipped). Records may straddle data-block boundaries. Returns the record
@@ -1063,11 +970,11 @@ where
     if d.list_data {
         return stream_list_data(reader, src, dg, chunk, f);
     }
-    let framing = Framing::new(src, dg)?;
+    let sorted = d.groups.len() == 1;
     let first = &src.groups[d.groups[0]];
     let dv_size = first.samples as usize;
     if d.blocks.iter().any(|b| b.kind == BlockKind::Dv) {
-        if !framing.sorted || first.inval_bytes != 0 {
+        if !sorted || first.inval_bytes != 0 {
             return Err(MdfError::Unsupported(
                 "##DV data blocks are only supported for sorted groups without invalidation bytes".into(),
             ));
@@ -1076,57 +983,88 @@ where
             return Ok(counts);
         }
     }
-    if framing.sorted && framing.id_len + first.samples as usize + first.inval_bytes as usize == 0 {
+    let mut cache = Inflated::default();
+    let total: u64 = d.blocks.iter().fold(0u64, |s, b| s.saturating_add(b.len));
+    if !sorted {
+        let id_len = d.rec_id_len as usize;
+        let groups = d.groups.iter().map(|&g| {
+            let g = &src.groups[g];
+            let size = u64::from(g.samples) + u64::from(g.inval_bytes);
+            (g.record_id, size, g.is_vlsd_storage())
+        });
+        let framing = Framing::new(d.rec_id_len, groups)?;
+        let mut scan = Scan::new(&framing, 0, total);
+        for blk in &d.blocks {
+            let mut off = 0u64;
+            while off < blk.len {
+                let n = (blk.len - off).min(chunk as u64);
+                let bytes = read_src(reader, blk, off, n, &mut cache)?;
+                off += n;
+                scan.feed(&bytes, |record| {
+                    counts[record.group] += 1;
+                    match record.text {
+                        true => Ok(()),
+                        false => f(record.group, &record.bytes[id_len..]),
+                    }
+                })?;
+            }
+        }
+        if scan.at < total {
+            return Err(cut_off(total - scan.at));
+        }
         return Ok(counts);
     }
 
     // Sorted data: read whole records per chunk so records only need
     // re-assembly where they straddle a data-block boundary.
-    let chunk = if framing.sorted {
-        let dt_len = framing.id_len + first.samples as usize + first.inval_bytes as usize;
-        let rec = dt_len.max(dv_size).max(1);
-        (chunk / rec).max(1) * rec
-    } else {
-        chunk
-    };
+    let id_len = d.rec_id_len as usize;
+    let dt_size = id_len + first.samples as usize + first.inval_bytes as usize;
+    if dt_size == 0 {
+        return Ok(counts);
+    }
+    let rec = dt_size.max(dv_size);
+    let chunk = (chunk / rec).max(1) * rec;
     let mut pending: Vec<u8> = Vec::new();
     let mut kind = BlockKind::Dt;
-    // Data-group bytes not read yet.
-    let mut unread: u64 = d.blocks.iter().fold(0u64, |s, b| s.saturating_add(b.len));
-    let mut cache = Inflated::default();
     for blk in &d.blocks {
         if blk.kind != kind && !pending.is_empty() {
             return Err(err("a record straddles a ##DT/##DV block boundary"));
         }
         kind = blk.kind;
+        let (len, id_len) = match kind {
+            BlockKind::Dv => (dv_size, 0),
+            BlockKind::Dt => (dt_size, id_len),
+        };
         let mut off = 0u64;
         while off < blk.len {
             let n = (blk.len - off).min(chunk as u64);
             let bytes = read_src(reader, blk, off, n, &mut cache)?;
             off += n;
-            unread -= n;
             let buf: &[u8] = if pending.is_empty() {
                 &bytes
             } else {
                 pending.extend_from_slice(&bytes);
                 &pending
             };
-            let mut pos = 0usize;
-            while pos < buf.len() {
-                let avail = (buf.len() - pos) as u64 + unread;
-                let Some((len, gpos, id_len, vlsd)) = framing.next(&buf[pos..], avail, kind, dv_size)? else {
-                    break;
-                };
-                if !vlsd {
-                    f(gpos, &buf[pos + id_len..pos + len])?;
-                }
-                counts[gpos] += 1;
-                pos += len;
+            let records = buf.chunks_exact(len);
+            let rest = records.remainder().to_vec();
+            for record in records {
+                f(0, &record[id_len..])?;
+                counts[0] += 1;
             }
-            pending = buf[pos..].to_vec();
+            pending = rest;
         }
     }
-    Ok(counts)
+    match pending.is_empty() {
+        true => Ok(counts),
+        false => Err(cut_off(pending.len() as u64)),
+    }
+}
+
+fn cut_off(left: u64) -> MdfError {
+    err(format!(
+        "data ends inside a record ({left} bytes left; truncated data or corrupt record length)"
+    ))
 }
 
 /// [`stream_records`] for `##LD` storage: the records of the data group's

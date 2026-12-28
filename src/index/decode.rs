@@ -6,8 +6,9 @@ use crate::blocks::common::{BlockHeader, BlockParse};
 use crate::blocks::conversion::ConversionBlock;
 use crate::error::MdfError;
 use crate::io::ByteRangeReader;
+use crate::parsing::interleaved::{self, Feed};
 use crate::parsing::record_decoder::{RecordDecoder, RecordParts, Sample};
-use crate::parsing::record_stream::{MAX_UNBACKED_RECORDS, unbacked_records_error};
+use crate::parsing::record_stream::{MAX_UNBACKED_RECORDS, stream_entry, unbacked_records_error};
 use crate::value::DecodedValue;
 use std::borrow::Cow;
 
@@ -356,6 +357,10 @@ impl MdfIndex {
         decoder: &RecordDecoder<'_>,
         reader: &mut R,
     ) -> Result<Vec<T>, MdfError> {
+        if channel.text_group.is_some() {
+            let records = Self::whole_read_records(group)? as u64;
+            return Self::vlsd_window_samples(group, channel, decoder, 0, records, reader);
+        }
         Self::check_vlsd_readable(channel)?;
         // The SD fragments' data sections form one virtual stream (an entry
         // may continue from one fragment into the next).
@@ -381,33 +386,13 @@ impl MdfIndex {
         Self::for_each_whole_records(reader, group, |run| {
             for record in run.chunks_exact(record_size) {
                 samples.push(match decoder.entry_offset(record)? {
-                    Some(offset) => decoder.decode_entry(Self::vlsd_entry(&stream, offset)?)?,
+                    Some(offset) => decoder.decode_entry(stream_entry(&stream, 0, offset)?)?,
                     None => T::from_value(None),
                 });
             }
             Ok(())
         })?;
         Ok(samples)
-    }
-
-    /// The payload of the entry at `offset` of a signal-data stream.
-    fn vlsd_entry(stream: &[u8], offset: u64) -> Result<&[u8], MdfError> {
-        let entry = usize::try_from(offset).ok().and_then(|at| stream.get(at..));
-        let Some((len, rest)) = entry.and_then(<[u8]>::split_first_chunk) else {
-            return Err(MdfError::InvalidFile(format!(
-                "VLSD entry at virtual offset {offset} is truncated: no room for its length prefix \
-                 in the {}-byte signal-data stream",
-                stream.len()
-            )));
-        };
-        let len = u32::from_le_bytes(*len);
-        rest.get(..len as usize).ok_or_else(|| {
-            MdfError::InvalidFile(format!(
-                "VLSD entry at virtual offset {offset} declares length {len} which runs past the end \
-                 of the {}-byte signal-data stream",
-                stream.len()
-            ))
-        })
     }
 
     /// Refuse VLSD channels the index reader cannot decode (missing signal
@@ -448,17 +433,24 @@ impl MdfIndex {
             }
             Ok(())
         })?;
-        Self::vlsd_entries(channel, decoder, &offsets, reader)
+        Self::vlsd_entries(group, channel, decoder, &offsets, reader)
     }
 
     /// The samples of a VLSD channel whose entries start at `offsets` (`None`:
     /// invalid). Reads the part of the signal data that holds them.
     pub(super) fn vlsd_entries<T: Sample, R: ByteRangeReader<Error = MdfError>>(
+        group: &IndexedChannelGroup,
         channel: &IndexedChannel,
         decoder: &RecordDecoder<'_>,
         offsets: &[Option<u64>],
         reader: &mut R,
     ) -> Result<Vec<T>, MdfError> {
+        if let (Some(texts), Some((data, _))) = (channel.text_group, group.mixed()?) {
+            return interleaved::texts(decoder, offsets, |range| {
+                let read = |from, to, f: Feed<'_>| Self::for_each_mixed_span(reader, data, (from, to), f);
+                data.places.entries(texts, range, read)
+            });
+        }
         Self::check_vlsd_readable(channel)?;
         // Virtual start of each ##SD fragment in the concatenated stream.
         let mut frag_starts = Vec::with_capacity(channel.vlsd_data_blocks.len());
@@ -502,7 +494,7 @@ impl MdfIndex {
         offsets
             .iter()
             .map(|offset| match offset {
-                Some(offset) => decoder.decode_entry(Self::vlsd_entry(&buf, offset - lo)?),
+                Some(offset) => decoder.decode_entry(stream_entry(&buf, lo, *offset)?),
                 None => Ok(T::from_value(None)),
             })
             .collect()

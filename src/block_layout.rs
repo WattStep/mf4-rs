@@ -960,7 +960,9 @@ impl<'a> Walker<'a> {
             "##HL" => {
                 return self.walk_header_list(offset);
             }
-            "" => {}
+            // The channel group of an unsorted data group that holds a
+            // channel's texts: shown with the other groups.
+            "" | "##CG" => {}
             other => {
                 // Unrecognised data block id - record it flat.
                 if self.visited.insert(offset)

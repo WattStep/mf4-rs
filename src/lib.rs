@@ -47,6 +47,7 @@ mod parallel;
 #[allow(missing_docs)]
 pub mod parsing {
     pub mod decoder;
+    pub(crate) mod interleaved;
     pub mod mdf_file;
     pub mod raw_channel;
     pub mod raw_channel_group;

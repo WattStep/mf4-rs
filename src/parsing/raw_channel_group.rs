@@ -1,4 +1,4 @@
-use crate::blocks::channel_group_block::ChannelGroupBlock;
+use crate::blocks::channel_group_block::{CG_FLAG_VLSD, ChannelGroupBlock};
 use crate::parsing::raw_channel::RawChannel;
 
 #[derive(Debug)]
@@ -8,4 +8,11 @@ pub struct RawChannelGroup {
     pub addr: u64,
     pub block: ChannelGroupBlock,
     pub raw_channels: Vec<RawChannel>,
+}
+
+impl RawChannelGroup {
+    /// Whether the records are texts or bytes of variable length.
+    pub(crate) fn is_text(&self) -> bool {
+        self.block.flags & CG_FLAG_VLSD != 0
+    }
 }

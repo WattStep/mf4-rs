@@ -72,7 +72,7 @@ impl Lookup {
         let mut locations = Vec::new();
         let mut groups = Vec::new();
         for (d, dg) in file.data_groups.iter().enumerate() {
-            for (c, cg) in dg.channel_groups.iter().enumerate() {
+            for (c, cg) in dg.groups_of_channels() {
                 locations.push((d, c));
                 groups.push(ChannelGroup::with_file_groups(dg, cg, &file.mmap, &file.data_groups));
             }
@@ -367,8 +367,9 @@ impl Mdf {
         })
     }
 
-    /// Decode the channels of each group with compressed data, and its time
-    /// axis, in one pass, so that each block is inflated once. The results go
+    /// Decode the channels of each group with compressed or unsorted data, and
+    /// its time axis, in one pass, so that each block is inflated (and searched
+    /// for the group's records) once. The results go
     /// to `batch`; what is missing there after an error is read channel by
     /// channel, and the channel at fault reports it.
     fn read_compressed(located: &[(ChannelGroup<'_>, usize)], raw: bool, window: Window, batch: &Batch) {
@@ -389,7 +390,7 @@ impl Mdf {
             let sections = group
                 .raw_data_group()
                 .record_sections(group.raw_channel_group(), group.mmap());
-            sections.is_ok_and(|s| s.is_compressed())
+            sections.is_ok_and(|s| s.is_compressed() || s.is_mixed())
         });
         let work: Vec<u64> = (members.iter())
             .map(|(g, channels)| {
@@ -707,7 +708,7 @@ impl Mdf {
         let mut groups = Vec::new();
 
         for raw_data_group in &self.raw.data_groups {
-            for raw_channel_group in &raw_data_group.channel_groups {
+            for (_, raw_channel_group) in raw_data_group.groups_of_channels() {
                 groups.push(ChannelGroup::with_file_groups(
                     raw_data_group,
                     raw_channel_group,

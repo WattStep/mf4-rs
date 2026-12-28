@@ -1,0 +1,278 @@
+//! Unsorted files: one data group with the records of several channel groups,
+//! told apart by their ids, as data loggers write them.
+
+mod common;
+
+use common::logger::{CHANNELS, Logger, expected, time};
+use common::{put_u64, tmp};
+use mf4_rs::column::{ColumnOptions, to_column_oriented_bytes};
+use mf4_rs::index::SliceRangeReader;
+use mf4_rs::{DecodedValue, Mdf, MdfError, MdfIndex, ReadOptions, Signal, cut_mdf_by_time, merge_files};
+
+fn variants() -> Vec<Logger> {
+    let mut all = Vec::new();
+    for id_len in [1, 2, 4, 8] {
+        for (block, compressed) in [(0, false), (0, true), (97, false), (7, false), (500, true)] {
+            all.push(Logger {
+                id_len,
+                block,
+                compressed,
+                ..Default::default()
+            });
+        }
+    }
+    // Several places to start from, and runs decoded on several cores.
+    for compressed in [false, true] {
+        all.push(Logger {
+            block: 300_001,
+            compressed,
+            frames: 25_000,
+            ..Default::default()
+        });
+    }
+    all
+}
+
+fn options(group: &str) -> ReadOptions {
+    ReadOptions::new().group(group)
+}
+
+/// The three ways to read, which must agree.
+struct Readers {
+    mdf: Mdf,
+    index: MdfIndex,
+    loaded: MdfIndex,
+    bytes: Vec<u8>,
+}
+
+impl Readers {
+    fn new(name: &str, bytes: Vec<u8>) -> Result<Self, MdfError> {
+        let path = tmp(name);
+        std::fs::write(&path, &bytes)?;
+        let index = MdfIndex::from_file(&path)?;
+        let mut loaded = MdfIndex::from_json(&index.to_json()?)?;
+        loaded.set_source(path.as_str());
+        Ok(Readers {
+            mdf: Mdf::from_file(&path)?,
+            index,
+            loaded,
+            bytes,
+        })
+    }
+
+    fn read_many(&self, names: &[&str], options: &ReadOptions) -> Result<Vec<Signal>, MdfError> {
+        let signals = self.mdf.read_many(names, options)?;
+        let mut custom = self.index.open(SliceRangeReader::new(self.bytes.clone()));
+        let mut others = vec![
+            self.index.read_many(names, options)?,
+            self.loaded.read_many(names, options)?,
+            custom.read_many(names, options)?,
+        ];
+        let single = |read: &dyn Fn(&str) -> Result<Signal, MdfError>| {
+            names.iter().map(|n| read(n)).collect::<Result<Vec<_>, _>>()
+        };
+        others.push(single(&|name| self.mdf.read(name, options))?);
+        others.push(single(&|name| self.index.read(name, options))?);
+        for other in &others {
+            for (a, b) in signals.iter().zip(other) {
+                assert_eq!(a.timestamps, b.timestamps, "{}", a.name);
+                assert!(a.values == b.values, "{}", a.name);
+            }
+        }
+        for (name, signal) in names.iter().zip(&signals) {
+            let plain = self.mdf.values(name, options)?;
+            let index = self.index.values(name, options)?;
+            assert_eq!(plain.len(), signal.values.len());
+            assert!(plain.iter().map(|v| v.to_bits()).eq(index.iter().map(|v| v.to_bits())));
+        }
+        Ok(signals)
+    }
+}
+
+#[test]
+fn every_reader_sorts_the_records() -> Result<(), MdfError> {
+    for (i, file) in variants().iter().enumerate() {
+        let readers = Readers::new(&format!("unsorted_{i}.mf4"), file.build())?;
+        // The groups that only hold texts are not shown.
+        let names: Vec<_> = readers.mdf.groups()?.into_iter().map(|g| g.name.unwrap()).collect();
+        assert_eq!(names, ["CAN", "LIN", "Empty"]);
+        assert_eq!(readers.index.groups()?.len(), 3);
+        for group in ["CAN", "LIN"] {
+            let channels: Vec<&str> = CHANNELS.iter().filter(|c| c.0 == group).map(|c| c.1).collect();
+            let times = expected(group, "Time", file.frames);
+            let all = readers.read_many(&channels, &options(group))?;
+            for (signal, name) in all.iter().zip(&channels) {
+                assert!(
+                    signal.values == expected(group, name, file.frames),
+                    "{group}/{name}, {i}"
+                );
+                let axis = signal.timestamps.iter().map(|&t| Some(DecodedValue::Float(t)));
+                assert!(*name == "Time" || axis.eq(times.iter().cloned()));
+            }
+            let records = times.len() as u64;
+            let windows = [(records / 2, 11), (0, 1), (3, 20), (records - 1, 1), (5, 0)];
+            for &(start, count) in &windows[..if file.block > 1000 { 1 } else { 5 }] {
+                let part = readers.read_many(&channels, &options(group).records(start, count))?;
+                for (part, all) in part.iter().zip(&all) {
+                    let range = start as usize..(start + count) as usize;
+                    assert!(part.values == all.values[range], "{group}/{}, {start}", part.name);
+                }
+            }
+            let (from, to) = (time(file.frames / 4), time(file.frames / 3));
+            let part = readers.read_many(&channels, &options(group).time(Some(from), Some(to)))?;
+            let inside = |t: &&f64| **t >= from && **t <= to;
+            assert_eq!(
+                part[1].timestamps.len(),
+                all[1].timestamps.iter().filter(inside).count()
+            );
+            assert!(part[1].timestamps.iter().all(|t| inside(&t)));
+        }
+        for range in [
+            readers.mdf.time_range("ID", None)?,
+            readers.index.time_range("ID", None)?,
+        ] {
+            let range = range.unwrap();
+            assert_eq!((range.start, range.end), (time(0), time(file.frames - 1)));
+        }
+        assert!(readers.read_many(&["Time"], &options("Empty"))?[0].values.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cut_off_last_record_is_left_out() -> Result<(), MdfError> {
+    let file = Logger {
+        frames: 5,
+        ..Default::default()
+    };
+    let (records, mut whole) = (file.records(), 0);
+    let ends: Vec<usize> = records
+        .iter()
+        .map(|r| {
+            whole += r.len();
+            whole
+        })
+        .collect();
+    let data = records.concat();
+    for cut in 0..=data.len() {
+        let mdf = Mdf::from_bytes(file.build_from(&data[..cut]))?;
+        let complete = &records[..ends.partition_point(|&end| end <= cut)];
+        let frames = complete.iter().filter(|r| r[0] == 1).count();
+        assert_eq!(mdf.values("ID", None)?.len(), frames, "{cut}");
+        assert_eq!(mdf.values("Checked", None)?.len(), frames, "{cut}");
+        // A frame without its data, which comes after it, is an error.
+        let data = mdf.read("Data", None);
+        match complete.iter().filter(|r| r[0] == 2).count() == frames {
+            true => assert!(data?.values == expected("CAN", "Data", frames)),
+            false => assert!(matches!(data, Err(MdfError::InvalidFile(_))), "{cut}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn damaged_records() -> Result<(), MdfError> {
+    let file = Logger::default();
+    let records = file.records().concat();
+    // An id that no group has.
+    let mut unknown = records.clone();
+    unknown[0] = 99;
+    // A text that claims to be longer than the data.
+    let mut long = records.clone();
+    long[1..5].copy_from_slice(&[0xff; 4]);
+    // Two groups with the same id.
+    let mut twice = file.build();
+    let find = |id: u8| {
+        let mut wanted = [0u8; 8];
+        wanted[0] = id;
+        let blocks = twice.windows(4).enumerate().filter(|(_, w)| w == b"##CG");
+        let mut groups = blocks.map(|(at, _)| at + 72);
+        groups.find(|&at| twice[at..at + 8] == wanted).unwrap()
+    };
+    let lin = find(3);
+    put_u64(&mut twice, lin, 1);
+    for (bytes, text) in [
+        (file.build_from(&unknown), "unknown record id 99"),
+        (twice, "duplicate record id 1"),
+    ] {
+        let path = tmp("unsorted_damaged.mf4");
+        std::fs::write(&path, &bytes)?;
+        let mdf = Mdf::from_file(&path)?;
+        for error in [
+            mdf.read("ID", None).err(),
+            mdf.read_many(&["ID", "Data"], None).err(),
+            MdfIndex::from_file(&path).err(),
+        ] {
+            assert!(error.as_ref().unwrap().to_string().contains(text), "{error:?}");
+        }
+    }
+    let mdf = Mdf::from_bytes(file.build_from(&long))?;
+    assert!(mdf.read("ID", None)?.values.is_empty());
+    // Changed bytes give an error or other values, but never a panic.
+    let bytes = file.build();
+    for at in 168..bytes.len().min(6000) {
+        for value in [0, 0xff] {
+            let mut bytes = bytes.clone();
+            bytes[at] = value;
+            if let Ok(mdf) = Mdf::from_bytes(bytes) {
+                for (group, name) in CHANNELS {
+                    let _ = mdf.read(name, &options(group));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn what_does_not_read_unsorted_files() -> Result<(), MdfError> {
+    let bytes = Logger::default().build();
+    let path = tmp("unsorted_refused.mf4");
+    std::fs::write(&path, &bytes)?;
+    let index = MdfIndex::from_file(&path)?;
+    let out = tmp("unsorted_out.mf4");
+    let errors = [
+        cut_mdf_by_time(&path, &out, 0.0, 1.0).err(),
+        merge_files(&out, &path, &path).err(),
+        MdfIndex::from_bytes(bytes.clone()).err(),
+        MdfIndex::from_range_reader(&mut SliceRangeReader::new(bytes.clone()), bytes.len() as u64).err(),
+        index.byte_ranges("ID", None).err(),
+    ];
+    for error in errors {
+        assert!(matches!(error, Some(MdfError::Unsupported(_))), "{error:?}");
+    }
+    // Older versions need the key that is left out, so they refuse the index.
+    let json: serde_json::Value = serde_json::from_str(&index.to_json()?).unwrap();
+    assert!(json["channel_groups"][0].get("data_blocks").is_none());
+    // Every number that says where the records are is checked.
+    let text = serde_json::to_string(&json["unsorted"]).unwrap();
+    let digit = |i: usize| text.as_bytes().get(i).is_some_and(u8::is_ascii_digit);
+    for start in (1..text.len()).filter(|&i| digit(i) && !digit(i - 1)) {
+        let end = (start..).find(|&i| !digit(i)).unwrap();
+        for other in ["0", "1", "18446744073709551615"] {
+            let changed = [&text[..start], other, &text[end..]].concat();
+            let mut json = json.clone();
+            json["unsorted"] = serde_json::from_str(&changed).unwrap();
+            if let Ok(mut index) = MdfIndex::from_json(&json.to_string()) {
+                index.set_source(path.as_str());
+                for (group, name) in CHANNELS {
+                    let _ = index.read(name, &options(group));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn layout_and_column_converter() -> Result<(), MdfError> {
+    let file = Logger::default();
+    let bytes = file.build();
+    let layout = Mdf::from_bytes(bytes.clone())?.file_layout()?;
+    assert_eq!(layout.blocks.iter().filter(|b| b.block_type == "##CG").count(), 5);
+    let mdf = Mdf::from_bytes(to_column_oriented_bytes(&bytes, &ColumnOptions::default())?.0)?;
+    for (group, name) in [("CAN", "ID"), ("CAN", "Checked"), ("LIN", "Value")] {
+        assert!(mdf.read(name, &options(group))?.values == expected(group, name, file.frames));
+    }
+    Ok(())
+}

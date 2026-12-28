@@ -24,8 +24,10 @@ pub use read::MdfReader;
 use crate::blocks::common::{BlockHeader, DataType};
 use crate::blocks::dz_block::DzInfo;
 use crate::error::MdfError;
+use crate::parsing::interleaved::Interleaved;
 use crate::types::{ChannelInfo, SourceInfo};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Represents the location and metadata of data blocks in the file
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +167,10 @@ pub struct IndexedChannel {
     /// For VLSD channels: locations of the ##SD fragments in chain order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vlsd_data_blocks: Vec<DataBlockInfo>,
+    /// For a VLSD channel in an unsorted data group: position of the channel
+    /// group that holds its signal data among those of the data group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text_group: Option<usize>,
 }
 
 impl IndexedChannel {
@@ -221,8 +227,25 @@ impl IndexedChannel {
     }
 }
 
-/// Channel group metadata and layout information
+/// The data of an unsorted data group, which holds the records of several
+/// channel groups.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct UnsortedData {
+    pub(crate) blocks: Vec<DataBlockInfo>,
+    pub(crate) places: Interleaved,
+}
+
+/// Where the records of a channel group in an unsorted data group are.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct UnsortedGroup {
+    /// Position of the data group in `MdfIndex::unsorted`.
+    pub(crate) data: usize,
+    /// Position of the channel group among those of the data group.
+    pub(crate) position: usize,
+}
+
+/// Channel group metadata and layout information
+#[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct IndexedChannelGroup {
     /// Group name
@@ -243,7 +266,9 @@ pub struct IndexedChannelGroup {
     pub record_count: u64,
     /// Channels in this group
     pub channels: Vec<IndexedChannel>,
-    /// Data block locations for this channel group
+    /// Data block locations for this channel group. Empty for one in an
+    /// unsorted data group, whose blocks hold the records of several groups.
+    #[serde(default)]
     pub data_blocks: Vec<DataBlockInfo>,
     /// Index (into [`MdfIndex::channel_groups`]) of the group holding this
     /// group's master channel when it is stored *remotely* — the MDF 4.2
@@ -264,9 +289,98 @@ pub struct IndexedChannelGroup {
     /// `invalidation_bytes` per record, one stream across the blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invalidation_blocks: Vec<DataBlockInfo>,
+    /// Set for a group in an unsorted data group.
+    #[serde(default)]
+    pub(crate) unsorted: Option<UnsortedGroup>,
+    /// What [`unsorted`](Self::unsorted) refers to, set by the build and by
+    /// [`MdfIndex::link_unsorted`].
+    #[serde(skip)]
+    pub(crate) unsorted_data: Option<Arc<UnsortedData>>,
+}
+
+/// Leaves `data_blocks` out for a group in an unsorted data group: versions
+/// that cannot read those need the field, so that they refuse the index
+/// instead of finding no records.
+impl Serialize for IndexedChannelGroup {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            name: &'a Option<String>,
+            comment: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            source: Option<usize>,
+            record_id_len: u8,
+            record_size: u32,
+            invalidation_bytes: u32,
+            record_count: u64,
+            channels: &'a [IndexedChannel],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            data_blocks: Option<&'a [DataBlockInfo]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            master_group: Option<usize>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            list_data: bool,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            invalidation_blocks: &'a [DataBlockInfo],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            unsorted: Option<UnsortedGroup>,
+        }
+        // Names every field, so that a new one is not forgotten here.
+        let Self {
+            name,
+            comment,
+            source,
+            record_id_len,
+            record_size,
+            invalidation_bytes,
+            record_count,
+            channels,
+            data_blocks,
+            master_group,
+            list_data,
+            invalidation_blocks,
+            unsorted,
+            unsorted_data: _,
+        } = self;
+        let saved = Saved {
+            name,
+            comment,
+            source: *source,
+            record_id_len: *record_id_len,
+            record_size: *record_size,
+            invalidation_bytes: *invalidation_bytes,
+            record_count: *record_count,
+            channels,
+            data_blocks: unsorted.is_none().then_some(data_blocks),
+            master_group: *master_group,
+            list_data: *list_data,
+            invalidation_blocks,
+            unsorted: *unsorted,
+        };
+        saved.serialize(serializer)
+    }
 }
 
 impl IndexedChannelGroup {
+    /// The blocks that hold the records, with those of other groups if the
+    /// data group is unsorted.
+    pub(crate) fn blocks(&self) -> &[DataBlockInfo] {
+        self.unsorted_data
+            .as_ref()
+            .map_or(&self.data_blocks, |data| &data.blocks)
+    }
+
+    /// Where the records are in an unsorted data group.
+    pub(crate) fn mixed(&self) -> Result<Option<(&UnsortedData, usize)>, MdfError> {
+        match (self.unsorted, &self.unsorted_data) {
+            (None, _) => Ok(None),
+            (Some(group), Some(data)) => Ok(Some((data, group.position))),
+            (Some(_), None) => Err(MdfError::InvalidIndex(
+                "load an index of a file with unsorted data groups with `load` or `from_json`".to_string(),
+            )),
+        }
+    }
+
     /// Invalidation bytes each record actually stores (none for an `##LD`
     /// list without `##DI` blocks).
     pub(crate) fn stored_invalidation_bytes(&self) -> u32 {
@@ -432,6 +546,9 @@ pub struct MdfIndex {
     /// Indexes saved before sources were indexed load with an empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceInfo>,
+    /// The unsorted data groups, to which their channel groups refer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unsorted: Vec<Arc<UnsortedData>>,
     /// The data source for lazy value reads. Populated by `from_file` /
     /// `from_url`, re-attachable after load via `set_source`. Never
     /// serialized — an index file is portable; the source is environment-local.

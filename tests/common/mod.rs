@@ -2,6 +2,8 @@
 //! checks of files that are still being written.
 #![allow(dead_code)] // Every test file uses some of them.
 
+pub mod logger;
+
 use mf4_rs::blocks::common::{BlockParse, DataType};
 use mf4_rs::blocks::dz_block::DzBlock;
 use mf4_rs::error::MdfError;
