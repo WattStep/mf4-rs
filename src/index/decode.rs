@@ -31,7 +31,7 @@ impl MdfIndex {
     }
 
     /// The decoder of `channel`, a channel of `group`.
-    fn decoder<'c>(
+    pub(super) fn decoder<'c>(
         group: &IndexedChannelGroup,
         channel: &IndexedChannel,
         conversion: Option<Cow<'c, ConversionBlock>>,
@@ -439,7 +439,6 @@ impl MdfIndex {
         count: u64,
         reader: &mut R,
     ) -> Result<Vec<T>, MdfError> {
-        Self::check_vlsd_readable(channel)?;
         let record_size = Self::checked_record_size(group)?;
         // Inline offsets of the window's records (None = invalid sample).
         let mut offsets: Vec<Option<u64>> = Vec::with_capacity((count as usize).min(1 << 24));
@@ -449,7 +448,18 @@ impl MdfIndex {
             }
             Ok(())
         })?;
+        Self::vlsd_entries(channel, decoder, &offsets, reader)
+    }
 
+    /// The samples of a VLSD channel whose entries start at `offsets` (`None`:
+    /// invalid). Reads the part of the signal data that holds them.
+    pub(super) fn vlsd_entries<T: Sample, R: ByteRangeReader<Error = MdfError>>(
+        channel: &IndexedChannel,
+        decoder: &RecordDecoder<'_>,
+        offsets: &[Option<u64>],
+        reader: &mut R,
+    ) -> Result<Vec<T>, MdfError> {
+        Self::check_vlsd_readable(channel)?;
         // Virtual start of each ##SD fragment in the concatenated stream.
         let mut frag_starts = Vec::with_capacity(channel.vlsd_data_blocks.len());
         let mut stream_len = 0u64;

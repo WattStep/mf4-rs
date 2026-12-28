@@ -18,11 +18,17 @@ use crate::io::{BorrowedSliceReader, MmapRangeReader};
 use crate::io::{BoundedReader, CachingRangeReader, HttpRangeReader};
 use crate::parallel::Shared;
 use crate::parsing::decoder::DecodedValue;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::parsing::together::{self, Column};
 use crate::signal::Signal;
 use crate::types::{GroupRef, ReadOptions, TimeRange, Window, resolve_records, search_time_window};
 use std::borrow::Cow;
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+use std::sync::{Mutex, PoisonError};
 
 /// Ranges recorded in one batched round that lie at most this far apart are
 /// fetched as one request (mirrors `WINDOW_BRIDGE_BYTES` in the TS driver).
@@ -165,6 +171,8 @@ struct Batch {
     /// Time axes, by the master's `(group, channel)` and the record window
     /// `(start, count)`.
     axes: Shared<(usize, usize, u64, u64), Vec<f64>>,
+    /// Values already decoded, by `(group, channel)`.
+    values: Mutex<HashMap<(usize, usize), Vec<Option<DecodedValue>>>>,
 }
 
 impl Batch {
@@ -172,7 +180,13 @@ impl Batch {
         Batch {
             windows: Shared::new(),
             axes: Shared::new(),
+            values: Mutex::default(),
         }
+    }
+
+    fn take_values(&self, target: (usize, usize)) -> Option<Vec<Option<DecodedValue>>> {
+        let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        values.remove(&target)
     }
 }
 
@@ -462,6 +476,7 @@ impl MdfIndex {
                     _ => None,
                 };
                 let batch = Batch::new();
+                self.read_compressed(&targets, window, options.raw, &mmap, &batch);
                 crate::parallel::signals(targets.len(), samples, |i| {
                     let mut reader = MmapRangeReader { mmap: mmap.clone() };
                     self.read_one_at(targets[i], window, options.raw, &mut reader, Some(&batch))
@@ -474,6 +489,115 @@ impl MdfIndex {
             #[cfg(feature = "http")]
             Source::Url(url) => self.read_many_url(url, &targets, window, options.raw),
         }
+    }
+
+    /// Decode the channels of each group with compressed data, and its time
+    /// axis, in one pass, as `Mdf::read_many` does: into `batch`, from where
+    /// [`read_one_at`](Self::read_one_at) takes them. An error leaves the
+    /// group to that, so that the channel at fault reports it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_compressed(
+        &self,
+        targets: &[(usize, usize)],
+        window: Window,
+        raw: bool,
+        mmap: &Arc<memmap2::Mmap>,
+        batch: &Batch,
+    ) {
+        let compressed = |g: usize| {
+            let group = &self.channel_groups[g];
+            let mut blocks = group.data_blocks.iter().chain(&group.invalidation_blocks);
+            blocks.any(|b| b.is_compressed)
+        };
+        let mut members: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for &(g, c) in targets {
+            members.entry(g).or_default().insert(c);
+        }
+        members.retain(|&g, _| compressed(g));
+        let members: Vec<_> = members.into_iter().collect();
+        let work: Vec<u64> = (members.iter())
+            .map(|(g, channels)| {
+                let records = self.channel_groups[*g].record_count;
+                records.saturating_mul(channels.len() as u64)
+            })
+            .collect();
+        together::for_groups(&work, |i| {
+            let (g, channels) = &members[i];
+            let mut reader = MmapRangeReader { mmap: mmap.clone() };
+            let _ = self.read_group(*g, channels, window, raw, &mut reader, batch);
+        });
+    }
+
+    /// Decode `channels` of group `g` and its time axis in one pass, into `batch`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_group<R: ByteRangeReader<Error = MdfError>>(
+        &self,
+        g: usize,
+        channels: &BTreeSet<usize>,
+        window: Window,
+        raw: bool,
+        reader: &mut R,
+        batch: &Batch,
+    ) -> Result<(), MdfError> {
+        let group = &self.channel_groups[g];
+        if !Self::stores_records(group) || Self::holds_no_records(group) {
+            return Ok(());
+        }
+        let stored = |c: &usize| !group.channels[*c].is_virtual();
+        let targets: Vec<usize> = channels.iter().copied().filter(stored).collect();
+        let Some(&first) = targets.first() else {
+            return Ok(());
+        };
+        let own = group.channels.iter().position(|c| c.is_master());
+        let own_axis = own.filter(|m| stored(m) && targets.iter().any(|c| c != m));
+        if targets.len() + usize::from(own_axis.is_some()) < 2 {
+            return Ok(());
+        }
+        let (start, count) = self.window_of((g, first), window, reader, Some(batch))?;
+        self.check_window(group, start, count)?;
+        let mut decoders = Vec::with_capacity(targets.len() + 1);
+        for (c, raw) in (targets.iter().map(|&c| (c, raw))).chain(own_axis.map(|m| (m, false))) {
+            let channel = &group.channels[c];
+            let conversion = self.read_conversion(channel, reader, raw)?;
+            decoders.push(Self::decoder(group, channel, conversion));
+        }
+        let columns = decoders.iter().enumerate().map(|(i, decoder)| {
+            let column = match targets.get(i) {
+                None => Column::times(count),
+                Some(&c) if group.channels[c].is_vlsd() => Column::offsets(count),
+                Some(_) => Column::values(count),
+            };
+            (decoder, column)
+        });
+        let decoded = together::decode(columns.collect(), Self::checked_record_size(group)?, count, |f| {
+            match window {
+                // Blocks that follow each other are inflated on several cores.
+                Window::All => Self::for_each_whole_records(reader, group, f),
+                _ => Self::for_each_window_records(reader, group, start, count, f),
+            }
+        })?;
+        for (i, column) in decoded.into_iter().enumerate() {
+            let values = match (column, targets.get(i)) {
+                (Column::Values(values), _) => values,
+                (Column::Offsets(offsets), Some(&c)) => {
+                    Self::vlsd_entries(&group.channels[c], &decoders[i], &offsets, reader)?
+                }
+                (Column::Times(times), _) => {
+                    let key = match window {
+                        Window::All => (0, u64::MAX),
+                        _ => (start, count),
+                    };
+                    if let Some(m) = own_axis {
+                        batch.axes.get((g, m, key.0, key.1), || Ok(times))?;
+                    }
+                    continue;
+                }
+                (Column::Offsets(_), None) => continue,
+            };
+            let mut all = batch.values.lock().unwrap_or_else(PoisonError::into_inner);
+            all.insert((g, targets[i]), values);
+        }
+        Ok(())
     }
 
     /// Read a numeric channel as plain `f64` values (no timestamps).
@@ -795,8 +919,9 @@ impl MdfIndex {
         batch: Option<&Batch>,
     ) -> Result<Signal, MdfError> {
         let master = self.master_location(g, c);
+        let decoded = batch.and_then(|b| b.take_values((g, c)));
         if window == Window::All {
-            let values = self.read_samples(g, c, raw, reader);
+            let values = decoded.map_or_else(|| self.read_samples(g, c, raw, reader), Ok);
             // Read the time axis even when the values failed, so a probing
             // reader records both gaps in one pass.
             let timestamps = match master {
@@ -812,7 +937,7 @@ impl MdfIndex {
             return Ok(self.make_signal(g, c, timestamps, values));
         }
         let (start, count) = self.window_of((g, c), window, reader, batch)?;
-        let values = self.read_window(g, c, (start, count), raw, reader);
+        let values = decoded.map_or_else(|| self.read_window(g, c, (start, count), raw, reader), Ok);
         let timestamps = match self.filled_master(g, c)? {
             Some((mg, m)) => Self::axis(batch, (mg, m, start, count), || {
                 self.read_window(mg, m, (start, count), false, reader)

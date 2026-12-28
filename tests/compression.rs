@@ -313,6 +313,31 @@ fn check_all_readers(fx: &Fixture) {
     // An index with a source reads too (the path the Python bindings take).
     let attached = MdfIndex::from_file(&fx.zipped).unwrap();
     assert_same_reads("index with source", &mut |n, o| attached.read(n, o), &plain);
+    // Several channels of a group are decoded in one pass: same signals, also
+    // with the time axis, text and a channel named twice among them.
+    for group in ["Fast", "Slow"] {
+        let mut names: Vec<_> = CHANNELS.iter().filter(|c| c.0 == group).map(|c| c.1).collect();
+        names.push(names[1]);
+        for options in windows() {
+            let options = options.group(group);
+            let expected: Result<Vec<_>, _> = names.iter().map(|n| plain.read(n, &options)).collect();
+            for (what, many) in [
+                ("Mdf", mdf.read_many(&names, &options)),
+                ("index", attached.read_many(&names, &options)),
+            ] {
+                match (&expected, many) {
+                    (Ok(expected), Ok(many)) => {
+                        assert_eq!(
+                            format!("{many:?}"),
+                            format!("{expected:?}"),
+                            "{what} {group} {options:?}"
+                        )
+                    }
+                    (expected, many) => assert_eq!(expected.is_err(), many.is_err(), "{what} {group} {options:?}"),
+                }
+            }
+        }
+    }
     let many = attached
         .read_many(&["Speed", "Count", "Label"], &ReadOptions::new().group("Fast"))
         .unwrap();
@@ -532,6 +557,8 @@ fn large_blocks_inflated_together_read_like_the_original() {
     let error = mdf.read("Speed", None).unwrap_err().to_string();
     assert!(error.contains("compressed data block"), "{error}");
     let error = reader.read("Speed", None).unwrap_err().to_string();
+    assert!(error.contains("compressed data block"), "{error}");
+    let error = mdf.read_many(&["Speed", "Count"], None).unwrap_err().to_string();
     assert!(error.contains("compressed data block"), "{error}");
     let before = ReadOptions::new().records(0, 12_000);
     assert_eq!(mdf.read("Speed", &before).unwrap().values.len(), 12_000);

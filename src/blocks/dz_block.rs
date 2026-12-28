@@ -198,6 +198,8 @@ pub(crate) const MAX_DEFLATE_RATIO: u64 = 1040;
 /// Inflate the compressed bytes `data` of a `##DZ` block described by `info`
 /// (see [`DzBlock::decompress`]).
 pub fn decompress(info: &DzInfo, data: &[u8]) -> Result<Vec<u8>, MdfError> {
+    #[cfg(test)]
+    counted::count(data);
     let org_len = usize::try_from(info.org_data_length).map_err(|_| {
         MdfError::Unsupported(format!(
             "##DZ block declares {} original bytes, more than this platform can address",
@@ -232,6 +234,33 @@ pub fn decompress(info: &DzInfo, data: &[u8]) -> Result<Vec<u8>, MdfError> {
         out = untranspose(&out, info.zip_parameter as usize);
     }
     Ok(out)
+}
+
+/// How often each block was inflated, by the address of its compressed bytes.
+#[cfg(test)]
+pub(crate) mod counted {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static COUNTS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+    pub(super) fn count(data: &[u8]) {
+        let mut counts = COUNTS.lock().unwrap();
+        *counts
+            .get_or_insert_default()
+            .entry(data.as_ptr() as usize)
+            .or_default() += 1;
+    }
+
+    /// The counts of the blocks inside `file` since the last call for them.
+    pub(crate) fn take(file: &[u8]) -> Vec<usize> {
+        let mut counts = COUNTS.lock().unwrap();
+        let all = counts.get_or_insert_default();
+        let inside: Vec<usize> = (all.keys().copied())
+            .filter(|&at| file.as_ptr_range().contains(&(at as *const u8)))
+            .collect();
+        inside.iter().filter_map(|at| all.remove(at)).collect()
+    }
 }
 
 /// Blocks kept by [`decompress_shared`] (per thread).

@@ -275,6 +275,12 @@ impl<'a> RecordSections<'a> {
         self.records
     }
 
+    /// Whether any block has to be inflated.
+    pub(crate) fn is_compressed(&self) -> bool {
+        let zipped = |s: &Section<'_>| matches!(s, Section::Zipped(_));
+        self.sections.iter().any(zipped) || self.invalidation.as_ref().is_some_and(|i| i.is_compressed())
+    }
+
     /// Whether the stored blocks confirm that there are `records` records.
     pub(crate) fn confirms(&self, records: u64) -> bool {
         let stored = self.sections.iter().fold(0u64, |n, s| n.saturating_add(s.stored_len()));

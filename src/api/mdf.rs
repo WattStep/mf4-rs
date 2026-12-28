@@ -7,22 +7,38 @@ use crate::error::MdfError;
 use crate::io::{BorrowedSliceReader, ByteRangeReader};
 use crate::parallel::{self, Shared};
 use crate::parsing::mdf_file::MdfFile;
+use crate::parsing::together::{self, Column};
 use crate::signal::Signal;
 use crate::types::{
     AttachmentInfo, ChannelInfo, ConversionInfo, GroupInfo, GroupRef, ReadOptions, TimeRange, Window,
     logical_group_members, merge_group_infos, resolve_records, search_time_window,
 };
+use crate::value::DecodedValue;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// What the channels of one `read_many` share. A time axis is known by the
 /// address of its channel block.
 struct Batch {
     /// Record windows of a time window, by time axis and the channel's number
     /// of records.
-    windows: Shared<(Option<usize>, u64), (u64, u64)>,
+    windows: Shared<(usize, u64), (u64, u64)>,
     /// Time axes, by the records decoded, `[start, end)`.
     axes: Shared<(usize, u64, u64), Vec<f64>>,
+    /// Values already decoded, by the address of the channel block.
+    values: Mutex<HashMap<usize, Vec<Option<DecodedValue>>>>,
+}
+
+impl Batch {
+    fn take_values(&self, channel: &Channel<'_>) -> Option<Vec<Option<DecodedValue>>> {
+        let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        values.remove(&block_address(channel))
+    }
+}
+
+/// The address of the channel block, which tells channels apart.
+fn block_address(channel: &Channel<'_>) -> usize {
+    std::ptr::from_ref(channel.block()) as usize
 }
 
 /// Names and time-axis links of every physical group, read once on the first
@@ -173,7 +189,7 @@ impl Lookup {
 /// via [`channel_groups`](Self::channel_groups) ([`ChannelGroup`] /
 /// [`Channel`]) for code that needs raw block access.
 pub struct Mdf {
-    raw: MdfFile,
+    pub(crate) raw: MdfFile,
     /// Group / channel names, filled on the first lookup.
     lookup: OnceLock<Lookup>,
 }
@@ -342,11 +358,123 @@ impl Mdf {
         let batch = Batch {
             windows: Shared::new(),
             axes: Shared::new(),
+            values: Mutex::default(),
         };
+        Self::read_compressed(&located, options.raw, window, &batch);
         parallel::signals(located.len(), samples, |i| {
             let (g, ci) = &located[i];
             Self::read_located(g, *ci, options.raw, window, Some(&batch))
         })
+    }
+
+    /// Decode the channels of each group with compressed data, and its time
+    /// axis, in one pass, so that each block is inflated once. The results go
+    /// to `batch`; what is missing there after an error is read channel by
+    /// channel, and the channel at fault reports it.
+    fn read_compressed(located: &[(ChannelGroup<'_>, usize)], raw: bool, window: Window, batch: &Batch) {
+        let mut members: Vec<(&ChannelGroup<'_>, Vec<usize>)> = Vec::new();
+        let mut positions = HashMap::new();
+        for (group, ci) in located {
+            let at = *positions
+                .entry(std::ptr::from_ref(group.raw_channel_group()))
+                .or_insert_with(|| {
+                    members.push((group, Vec::new()));
+                    members.len() - 1
+                });
+            if !members[at].1.contains(ci) {
+                members[at].1.push(*ci);
+            }
+        }
+        members.retain(|(group, _)| {
+            let sections = group
+                .raw_data_group()
+                .record_sections(group.raw_channel_group(), group.mmap());
+            sections.is_ok_and(|s| s.is_compressed())
+        });
+        let work: Vec<u64> = (members.iter())
+            .map(|(g, channels)| {
+                let records = g.raw_channel_group().block.cycles_nr;
+                records.saturating_mul(channels.len() as u64)
+            })
+            .collect();
+        together::for_groups(&work, |i| {
+            let (group, channels) = &members[i];
+            let _ = Self::read_group(group, channels, raw, window, batch);
+        });
+    }
+
+    /// Decode `channels` of `g` and its time axis in one pass, into `batch`.
+    fn read_group(
+        g: &ChannelGroup<'_>,
+        channels: &[usize],
+        raw: bool,
+        window: Window,
+        batch: &Batch,
+    ) -> Result<(), MdfError> {
+        let master = g.master_channel();
+        let master_prepared = master.as_ref().map(|m| m.prepare(false)).transpose()?;
+        let mut targets = Vec::with_capacity(channels.len());
+        for &ci in channels {
+            let channel = g.channel_at(ci);
+            let prepared = channel.prepare(raw)?;
+            if prepared.stored().is_some() {
+                targets.push((channel, prepared));
+            }
+        }
+        // All channels in the records have the same number of them.
+        let Some((channel, prepared)) = targets.first() else {
+            return Ok(());
+        };
+        let own_axis = match (&master, &master_prepared) {
+            (Some(m), Some(mp)) if std::ptr::eq(m.raw_channel_group(), g.raw_channel_group()) => {
+                let others = targets.iter().any(|(c, _)| !std::ptr::eq(c.block(), m.block()));
+                mp.stored().filter(|_| others).map(|(_, decoder)| (m, decoder))
+            }
+            _ => None,
+        };
+        if targets.len() + usize::from(own_axis.is_some()) < 2 {
+            return Ok(());
+        }
+        let other = |m: &Channel<'_>| !std::ptr::eq(m.block(), channel.block());
+        let (start, count) = Self::window_of(
+            channel,
+            prepared,
+            master.as_ref().filter(|m| other(m)).zip(master_prepared.as_ref()),
+            raw,
+            window,
+            Some(batch),
+        )?;
+        let mut columns = Vec::with_capacity(targets.len() + 1);
+        for (_, prepared) in &targets {
+            let (_, decoder) = prepared.stored().expect("only stored channels are kept");
+            columns.push((decoder, prepared.column(count)));
+        }
+        columns.extend(own_axis.map(|(_, decoder)| (decoder, Column::times(count))));
+        // The time axis keeps the blocks that a search of it has inflated.
+        let of_axis = master_prepared.as_ref().filter(|_| own_axis.is_some());
+        let (sections, _) = of_axis.unwrap_or(prepared).stored().expect("checked above");
+        let end = start.saturating_add(count);
+        let mut decoded = together::decode(columns, sections.record_length(), count, |f| {
+            sections.for_each_run(start, end, f)
+        })?;
+        if let Some((m, _)) = own_axis
+            && let Some(Column::Times(times)) = decoded.pop()
+        {
+            batch.axes.get((block_address(m), start, end), || Ok(times))?;
+        }
+        let decoded: Vec<_> = decoded.into_iter().map(|c| Mutex::new(Some(c))).collect();
+        let samples = count.saturating_mul(targets.len() as u64);
+        let values = parallel::map(targets.len(), samples, |i| {
+            let column = decoded[i].lock().unwrap_or_else(PoisonError::into_inner).take();
+            column.map(|column| targets[i].1.finish(column)).transpose()
+        });
+        for ((channel, _), values) in targets.iter().zip(values) {
+            if let Some(values) = values? {
+                let mut all = batch.values.lock().unwrap_or_else(PoisonError::into_inner);
+                all.insert(block_address(channel), values);
+            }
+        }
+        Ok(())
     }
 
     fn read_impl(&self, name: &str, options: &ReadOptions) -> Result<Signal, MdfError> {
@@ -370,19 +498,12 @@ impl Mdf {
         let master = g.master_channel().filter(|m| !std::ptr::eq(m.block(), channel.block()));
         let prepared = channel.prepare(raw)?;
         let master_prepared = master.as_ref().map(|m| m.prepare(false)).transpose()?;
-        let name = channel.name()?.unwrap_or_default();
-        let locate = || Self::record_window(channel, &name, &prepared, master_prepared.as_ref(), raw, window);
-        let (start, count) = match (batch, &master_prepared) {
-            (Some(batch), Some(_)) if matches!(window, Window::Time(..)) => {
-                let key = (
-                    master.as_ref().map(|m| m.block() as *const _ as usize),
-                    prepared.record_count(),
-                );
-                *batch.windows.get(key, locate)?
-            }
-            _ => locate()?,
+        let axis = master.as_ref().zip(master_prepared.as_ref());
+        let (start, count) = Self::window_of(channel, &prepared, axis, raw, window, batch)?;
+        let values = match batch.and_then(|b| b.take_values(channel)) {
+            Some(values) => values,
+            None => prepared.samples(start, start + count)?,
         };
-        let values = prepared.samples(start, start + count)?;
         let timestamps = match (&master, &master_prepared) {
             (Some(m), Some(mp)) if mp.record_count() > 0 => {
                 // A whole read pairs the values with the whole time axis.
@@ -392,7 +513,7 @@ impl Mdf {
                 };
                 match batch {
                     Some(batch) => {
-                        let key = (m.block() as *const _ as usize, from, to);
+                        let key = (block_address(m), from, to);
                         batch.axes.get(key, || mp.samples(from, to))?.to_vec()
                     }
                     None => mp.samples(from, to)?,
@@ -401,11 +522,38 @@ impl Mdf {
             _ => Vec::new(),
         };
         Ok(Signal {
-            name,
+            name: channel.name()?.unwrap_or_default(),
             unit: channel.unit()?,
             timestamps,
             values,
         })
+    }
+
+    /// [`record_window`](Self::record_window), searched once per `batch` for
+    /// the channels with the same time axis.
+    fn window_of(
+        channel: &Channel<'_>,
+        prepared: &PreparedChannel<'_>,
+        master: Option<(&Channel<'_>, &PreparedChannel<'_>)>,
+        raw: bool,
+        window: Window,
+        batch: Option<&Batch>,
+    ) -> Result<(u64, u64), MdfError> {
+        let locate = || {
+            let name = channel.name()?.unwrap_or_default();
+            Self::record_window(channel, &name, prepared, master.map(|(_, m)| m), raw, window)
+        };
+        let axis = match master {
+            Some((m, _)) => Some(m),
+            None => Some(channel).filter(|c| c.is_master()),
+        };
+        match (batch, axis) {
+            (Some(batch), Some(axis)) if matches!(window, Window::Time(..)) => {
+                let key = (block_address(axis), prepared.record_count());
+                Ok(*batch.windows.get(key, locate)?)
+            }
+            _ => locate(),
+        }
     }
 
     /// Records `(start, count)` a window selects in `channel` (prepared as
