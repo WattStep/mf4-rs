@@ -1,6 +1,6 @@
 # mf4-rs
 
-`mf4-rs` is a minimal Rust library for working with ASAM MDF 4 (Measurement Data Format) files. It supports parsing existing files as well as writing new ones through a safe API, implementing a subset of the MDF 4.1 specification sufficient for simple data logging and inspection tasks.
+`mf4-rs` is a minimal Rust library for working with ASAM MDF 4 (Measurement Data Format) files. It supports parsing existing files as well as writing new ones through a safe API, reading versions 4.00 to 4.20 and implementing a subset of the MDF 4.1 specification sufficient for simple data logging and inspection tasks.
 
 The library ships for three ecosystems, all released together from this repository:
 

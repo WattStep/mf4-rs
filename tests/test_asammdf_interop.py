@@ -646,6 +646,46 @@ def test_performance_read():
 # ---------------------------------------------------------------------------
 
 
+def test_mdf_400_files():
+    """MDF 4.00 files written by asammdf: numbers, text, invalid samples,
+    conversions, an attachment and several groups read the same."""
+    path = tmp("v400")
+    try:
+        n = 500
+        t = np.arange(n) * 0.01
+        states = {f"val_{i}": i for i in range(3)} | {f"text_{i}": f"state {i}".encode() for i in range(3)}
+        signals = [
+            Signal(np.arange(n, dtype=np.int16), t, name="Int", unit="rpm"),
+            Signal(np.arange(n, dtype=np.uint8), t, name="Linear", conversion={"a": 0.5, "b": -3.0}),
+            Signal(np.arange(n, dtype=np.uint8) % 3, t, name="State", conversion=states),
+            Signal(np.arange(n) * 0.1, t, name="Holes", invalidation_bits=np.arange(n) % 3 == 0),
+            Signal(np.array([f"t{i}".encode() for i in range(n)]), t, name="Text", encoding="utf-8"),
+        ]
+        mdf = AsamMDF(version="4.00")
+        mdf.append(signals)
+        mdf.append([Signal(np.arange(7, dtype=np.float32), np.arange(7.0), name="Slow")])
+        mdf.attach(b"some notes", file_name="notes.txt", mime="text/plain")
+        mdf.save(path, overwrite=True)
+        mdf.close()
+        with open(path, "rb") as f:
+            assert f.read(16)[8:].startswith(b"4.00"), "asammdf did not write a 4.00 file"
+
+        for reader in (mf4_rs.Mdf.from_file(path), mf4_rs.MdfIndex.from_file(path)):
+            assert np.array_equal(reader.values("Int"), np.arange(n))
+            assert reader.channel("Int").unit == "rpm"
+            assert np.array_equal(reader.values("Linear"), (np.arange(n) % 256) * 0.5 - 3.0)
+            assert list(reader.read("State").values[:4]) == ["state 0", "state 1", "state 2", "state 0"]
+            holes = reader.values("Holes")
+            assert np.array_equal(np.isnan(holes), np.arange(n) % 3 == 0)
+            assert np.array_equal(holes[1::3], (np.arange(n) * 0.1)[1::3])
+            assert list(reader.read("Text").values) == [f"t{i}" for i in range(n)]
+            assert np.array_equal(reader.read("Slow").timestamps, np.arange(7.0))
+            assert [a.file_name for a in reader.attachments] == ["notes.txt"]
+            assert bytes(reader.attachment_data(0)) == b"some notes"
+    finally:
+        cleanup(path)
+
+
 if __name__ == "__main__":
     print("mf4-rs <-> asammdf cross-compatibility tests\n")
 
@@ -664,6 +704,7 @@ if __name__ == "__main__":
         ("linear conversion cross-read", test_linear_conversion_cross_read),
         ("units and comments readable", test_units_and_comments_readable),
         ("cut preserves asammdf VLSD strings", test_cut_asammdf_vlsd_string),
+        ("MDF 4.00 files", test_mdf_400_files),
         ("performance: write", test_performance_write),
         ("performance: read", test_performance_read),
     ]

@@ -2083,7 +2083,7 @@ fn cut_mdf_by_utc(
 /// output : str
 ///     Destination path for the merged file. May be one of the inputs.
 /// first, second : str
-///     Source file paths. Must be MDF 4.10+ files; compressed ones are
+///     Source file paths. Must be MDF 4.00+ files; compressed ones are
 ///     read too.
 #[cfg_attr(feature = "stubs", gen_stub_pyfunction)]
 #[pyfunction]
