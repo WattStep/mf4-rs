@@ -10,7 +10,8 @@ import { toColumnOrientedStream, type ColumnOptions, type ColumnReport } from ".
  *
  * The output is written to a temporary file in its directory and renamed when
  * it is complete, so `outputPath` may be the input itself (also through a
- * link), and a failed conversion leaves an existing output file as it was.
+ * link), and a failed conversion leaves an existing output file as it was. An
+ * existing file is only replaced once the new one is on the physical disk.
  */
 export async function toColumnOrientedFile(
   inputPath: string,
@@ -41,7 +42,12 @@ export async function toColumnOrientedFile(
     return withFile(target, "w", (output) => convert(inputPath, output, options));
   }
   try {
-    const report = withFile(temp, "r+", (output) => convert(inputPath, output, options));
+    const report = withFile(temp, "r+", (output) => {
+      const converted = convert(inputPath, output, options);
+      // Before the only copy may be replaced, against a power cut.
+      if (existing) fs.fsyncSync(output);
+      return converted;
+    });
     if (existing) {
       try {
         fs.chownSync(temp, existing.uid, existing.gid);

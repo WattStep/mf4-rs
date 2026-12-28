@@ -542,6 +542,8 @@ when it is complete (`repair_file` forces it onto the physical disk before
 that), so the output may be one of the inputs, and a failed call
 leaves an existing output file as it was. Windows does not replace a file that
 is mapped into memory: there, close every `Mdf` of the output first.
+An existing output is only replaced once the new file is on the physical disk,
+so a power cut cannot destroy both; this takes longer than writing a new file.
 
 The cut, merge and layout tools are path-based and not part of the TypeScript
 package.
