@@ -15,6 +15,10 @@ use crate::error::MdfError;
 /// mapped would destroy the input and kill the process with `SIGBUS`. On an
 /// error, nothing is left behind and an existing file keeps its contents.
 ///
+/// Before it replaces an existing file, the new one is forced onto the physical
+/// disk: a power cut must not destroy both. A new output puts nothing at risk, so
+/// that case is spared the time.
+///
 /// `write` must drop every mapping of the inputs before it returns: Windows
 /// refuses to replace a mapped file.
 ///
@@ -56,8 +60,11 @@ pub(crate) fn replace_file<T>(
     };
     let result = write(file)?;
     if let Some(metadata) = &existing {
+        // Opened first: the permissions may not allow it later.
+        let file = OpenOptions::new().write(true).open(&temp.0)?;
         keep_owner(&temp.0, metadata);
         std::fs::set_permissions(&temp.0, metadata.permissions())?;
+        file.sync_all()?;
     }
     match std::fs::rename(&temp.0, &target) {
         // E.g. another user's file in a sticky directory.
