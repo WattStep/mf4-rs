@@ -15,6 +15,9 @@ permissions:
 jobs:
   compute-bump:
     name: Compute SemVer bump from Conventional Commits
+    # Forks and copies never release: every other job needs this one, so none
+    # of them runs either (no version bump, tag, GitHub release or publish).
+    if: github.repository == 'dmagyar-0/mf4-rs'
     runs-on: ubuntu-latest
     outputs:
       release_needed: ${{ steps.bump.outputs.release_needed }}
