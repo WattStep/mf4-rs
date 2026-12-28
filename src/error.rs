@@ -41,8 +41,8 @@ pub enum MdfError {
     #[error(r#"Invalid file identifier: Expected "MDF     ", found {0}"#)]
     FileIdentifierError(String),
 
-    /// The file is an MDF version older than 4.1.
-    #[error(r#"File version too low: Expected "> 4.1", found {0}"#)]
+    /// The file is an MDF version older than 4.00.
+    #[error(r#"File version too low: Expected "4.00" or later, found {0}"#)]
     FileVersioningError(String),
 
     /// A link leads to a block of another type.

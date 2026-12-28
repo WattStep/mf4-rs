@@ -1151,7 +1151,7 @@ def merge_files(output: builtins.str, first: builtins.str, second: builtins.str)
     output : str
         Destination path for the merged file. May be one of the inputs.
     first, second : str
-        Source file paths. Must be MDF 4.10+ files; compressed ones are
+        Source file paths. Must be MDF 4.00+ files; compressed ones are
         read too.
     """
 

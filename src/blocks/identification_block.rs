@@ -157,10 +157,10 @@ impl IdentificationBlock {
         }
 
         let (major, minor) = Self::parse_block_version(&bytes[8..16])?;
-        let version_u16 = major * 100 + minor;
+        let version_u16 = major.saturating_mul(100).saturating_add(minor);
 
-        if version_u16 < 410 {
-            return Err(MdfError::FileVersioningError(version_u16.to_string()));
+        if version_u16 < 400 {
+            return Err(MdfError::FileVersioningError(format!("{major}.{minor:02}")));
         }
 
         Ok(Self {
