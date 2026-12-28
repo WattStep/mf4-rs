@@ -66,6 +66,66 @@ pub(crate) struct WalkLimits {
     lists: u32,
 }
 
+/// Structures inside structures that are followed.
+const MAX_STRUCTURE_DEPTH: usize = 16;
+
+/// The order in which a walk visits a group's channels: the members of a
+/// structure (a channel whose composition is a list of `##CN` blocks) come
+/// right after it. Both walks use this, so both find the same channels.
+pub(crate) struct ChannelLists {
+    /// The lists being followed: number and next channel, innermost last.
+    open: Vec<(u32, u64)>,
+}
+
+impl ChannelLists {
+    pub(crate) fn new(first: u64, limits: &mut WalkLimits) -> Self {
+        ChannelLists {
+            open: vec![(limits.start_list(), first)],
+        }
+    }
+
+    /// The address of the next channel. It must be followed by a call of
+    /// [`found`](Self::found) or [`unreadable`](Self::unreadable).
+    pub(crate) fn next(&mut self, limits: &mut WalkLimits) -> Result<Option<u64>, MdfError> {
+        while self.open.last().is_some_and(|&(_, next)| next == 0) {
+            self.open.pop();
+        }
+        let Some(&(list, addr)) = self.open.last() else {
+            return Ok(None);
+        };
+        limits.visit(list, addr, "channel")?;
+        Ok(Some(addr))
+    }
+
+    /// Go on after `channel`; `members`: its composition is a `##CN` block.
+    pub(crate) fn found(
+        &mut self,
+        channel: &ChannelBlock,
+        members: bool,
+        limits: &mut WalkLimits,
+    ) -> Result<(), MdfError> {
+        if let Some((_, next)) = self.open.last_mut() {
+            *next = channel.next_ch_addr;
+        }
+        if members {
+            // Also ends a structure that contains itself.
+            if self.open.len() > MAX_STRUCTURE_DEPTH {
+                return Err(MdfError::BlockLinkError(format!(
+                    "the structure at address {:#x} is nested more than {MAX_STRUCTURE_DEPTH} levels deep or contains itself",
+                    channel.component_addr
+                )));
+            }
+            self.open.push((limits.start_list(), channel.component_addr));
+        }
+        Ok(())
+    }
+
+    /// The channel cannot be read yet, so the rest of its list is unknown.
+    pub(crate) fn unreadable(&mut self) {
+        self.open.pop();
+    }
+}
+
 /// Metadata that is read of any file, whatever size a server claims for it.
 const MAX_METADATA: u64 = 64 << 30;
 

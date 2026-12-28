@@ -1,4 +1,4 @@
-use crate::blocks::limits::WalkLimits;
+use crate::blocks::limits::{ChannelLists, WalkLimits};
 use byteorder::{ByteOrder, LittleEndian};
 
 use crate::blocks::channel_block::ChannelBlock;
@@ -202,12 +202,9 @@ impl ChannelGroupBlock {
         limits: &mut WalkLimits,
     ) -> Result<Vec<ChannelBlock>, MdfError> {
         let mut channels = Vec::new();
-        let mut current_ch_addr = self.first_ch_addr;
-        let list = limits.start_list();
-
-        while current_ch_addr != 0 {
-            limits.visit(list, current_ch_addr, "channel")?;
-            let mut channel = ChannelBlock::from_bytes(bytes_from(mmap, current_ch_addr, 160)?)?;
+        let mut lists = ChannelLists::new(self.first_ch_addr, limits);
+        while let Some(addr) = lists.next(limits)? {
+            let mut channel = ChannelBlock::from_bytes(bytes_from(mmap, addr, 160)?)?;
             limits.channel(&channel)?;
             // A conversion that cannot be parsed fails the reads that need it
             // (`load_conversion`), not the whole file.
@@ -215,7 +212,8 @@ impl ChannelGroupBlock {
                 let size = channel.conversion.as_ref().map_or(0, |c| c.own_size());
                 limits.conversions.take(size);
             }
-            current_ch_addr = channel.next_ch_addr;
+            let members = bytes_from(mmap, channel.component_addr, 24).is_ok_and(|b| b.starts_with(b"##CN"));
+            lists.found(&channel, members, limits)?;
             channels.push(channel);
         }
 

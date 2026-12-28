@@ -272,6 +272,12 @@ every method above works on it; the array's own name is not a channel. Arrays
 the mapping does not describe (CG / DG template storage, dynamic sizes,
 nested compositions) keep reading as a single channel.
 
+**Structures.** The members of a structure (a channel composed of other
+channels, such as `CAN_DataFrame` in bus logs) are ordinary channels right
+after it, under the names the file gives them (`CAN_DataFrame.ID`,
+`CAN_DataFrame.DataBytes`). The structure itself stays a channel that holds
+its raw bytes.
+
 **`GroupInfo`** — `name`, `comment`, `record_count`, `channel_names`,
 `master_channel` (name of the time channel, local or the remote master of a
 column-oriented group), `channels` (list of `ChannelInfo`), `source` (the

@@ -687,8 +687,17 @@ impl<'a> Walker<'a> {
         );
 
         self.walk_text_like(cn.name_addr)?;
-        if self.peek_id(cn.component_addr).as_deref() == Some("##CA") {
-            self.walk_array(cn.component_addr)?;
+        match self.peek_id(cn.component_addr).as_deref() {
+            Some("##CA") => self.walk_array(cn.component_addr)?,
+            // The members of a structure.
+            Some("##CN") => self.nested(|w| {
+                let mut member = cn.component_addr;
+                while member != 0 {
+                    member = w.walk_channel(member)?;
+                }
+                Ok(())
+            })?,
+            _ => {}
         }
         self.walk_source(cn.source_addr)?;
         self.walk_conversion(cn.conversion_addr)?;

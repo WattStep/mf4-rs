@@ -32,7 +32,7 @@ use crate::blocks::common::{BlockHeader, BlockParse, read_string_block_via_reade
 use crate::blocks::data_group_block::DataGroupBlock;
 use crate::blocks::header_block::HeaderBlock;
 use crate::blocks::identification_block::IdentificationBlock;
-use crate::blocks::limits::{CopyBudget, WalkLimits};
+use crate::blocks::limits::{ChannelLists, CopyBudget, WalkLimits};
 use crate::error::MdfError;
 use crate::io::{ByteRangeReader, is_gap};
 
@@ -48,6 +48,25 @@ where
     }
     let block = reader.read_range_optional(cn.conversion_addr, CC_UNIT_END)?;
     Ok(block.map_or(0, |block| conversion_unit_link(&block)))
+}
+
+/// Whether the composition of `cn` is a list of channels (a structure). One
+/// that cannot be read is none, as for arrays; `false` also in a probing pass
+/// that does not have the block yet.
+fn has_members<R>(reader: &mut R, cn: &ChannelBlock, file_size: u64) -> Result<bool, MdfError>
+where
+    R: ByteRangeReader<Error = MdfError>,
+{
+    let end = cn.component_addr.checked_add(24);
+    if cn.component_addr == 0 || end.is_none_or(|end| end > file_size) {
+        return Ok(false);
+    }
+    match reader.read_range(cn.component_addr, 24) {
+        Ok(head) => Ok(head.starts_with(b"##CN")),
+        Err(MdfError::TooShortBuffer { .. }) => Ok(false),
+        Err(e) if is_gap(reader, &e) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The element channels of `cn` when it is an array channel the element
@@ -223,20 +242,18 @@ where
             limits.memory.texts([&cg_name, &cg_comment])?;
             limits.elements.start_group(cg.samples_byte_nr);
             let mut channels = Vec::new();
-            let mut ch_addr = cg.first_ch_addr;
-            let cn_list = limits.start_list();
-            while ch_addr != 0 {
-                limits.visit(cn_list, ch_addr, "channel")?;
+            let mut lists = ChannelLists::new(cg.first_ch_addr, &mut limits);
+            while let Some(ch_addr) = lists.next(&mut limits)? {
                 let cn_bytes = match reader.read_range(ch_addr, CN_BLOCK_LEN) {
                     Ok(b) => b,
                     Err(e) => {
                         // Same batched gap discovery rationale again: stop
-                        // walking this group's channel chain (keeping the
-                        // channels already found), and continue with the
-                        // group and the next channel group — `next_cg_addr`
-                        // is already known.
+                        // walking this list of channels (keeping the
+                        // channels already found), and continue with what is
+                        // known of the group and the next channel group.
                         if is_gap(reader, &e) {
-                            break;
+                            lists.unreadable();
+                            continue;
                         }
                         return Err(e);
                     }
@@ -254,7 +271,10 @@ where
                     match reader.read_range(ch_addr, len) {
                         Ok(b) => b,
                         // A probing miss, handled like the first ##CN read.
-                        Err(e) if is_gap(reader, &e) => break,
+                        Err(e) if is_gap(reader, &e) => {
+                            lists.unreadable();
+                            continue;
+                        }
                         Err(e) => return Err(e),
                     }
                 } else {
@@ -262,7 +282,8 @@ where
                 };
                 let cn = ChannelBlock::from_bytes(&cn_bytes)?;
                 limits.channel(&cn)?;
-                let next_ch_addr = cn.next_ch_addr;
+                let members = has_members(reader, &cn, file_size)?;
+                lists.found(&cn, members, &mut limits)?;
 
                 let name = read_string_block_via_reader(reader, cn.name_addr)?;
                 let unit_addr = unit_address(reader, &cn, file_size)?;
@@ -299,8 +320,6 @@ where
                         comment,
                     }),
                 }
-
-                ch_addr = next_ch_addr;
             }
 
             groups.push(WalkedGroup {
