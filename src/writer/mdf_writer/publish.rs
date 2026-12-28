@@ -556,4 +556,75 @@ mod tests {
             }
         }
     }
+
+    /// Of the writes that no sync separates from the mark, any may be missing: the file with the
+    /// mark must be complete without each of them.
+    #[test]
+    fn the_mark_of_a_finished_file_reaches_the_disk_last() {
+        let disk = Disk::default();
+        let mut writer = MdfWriter::with_backend(disk.clone());
+        writer.init_mdf_file().unwrap();
+        let ids: Vec<String> = (0..3)
+            .map(|group| {
+                let id = writer.add_channel_group(None).unwrap();
+                writer.add_time_channel(&id, "t").unwrap();
+                if group == 1 {
+                    writer.add_string_channel(&id, "text").unwrap();
+                }
+                id
+            })
+            .collect();
+        for id in &ids {
+            writer.start_data_block(id).unwrap();
+        }
+        write(&mut writer, &ids, 0..6);
+        writer.flush(true).unwrap();
+        write(&mut writer, &ids, 6..12);
+        writer.finalize().unwrap();
+
+        let operations = disk.0.borrow();
+        let is_mark = |o: &Operation| matches!(o, Operation::Write(0, bytes) if bytes.starts_with(b"MDF     "));
+        let mark = operations.iter().position(is_mark).unwrap();
+        assert!(
+            matches!(operations[mark - 1], Operation::Sync),
+            "no sync before the mark"
+        );
+        assert!(
+            operations[mark..].iter().any(|o| matches!(o, Operation::Sync)),
+            "no sync after the mark"
+        );
+    }
+
+    /// Records behind the last flush get counted when another group's block follows them. After a
+    /// power cut the count must not cover records that never reached the disk.
+    #[test]
+    fn records_reach_the_disk_before_they_are_counted() {
+        let disk = Disk::default();
+        let mut writer = MdfWriter::with_backend(disk.clone());
+        writer.init_mdf_file().unwrap();
+        let ids = [(); 2].map(|()| {
+            let id = writer.add_channel_group(None).unwrap();
+            writer.add_time_channel(&id, "t").unwrap();
+            id
+        });
+        for id in &ids {
+            writer.start_data_block(id).unwrap();
+        }
+        writer.write_record(&ids[0], &[DecodedValue::Float(1.0)]).unwrap();
+        writer.flush(true).unwrap();
+        let count = writer.open_dts[&ids[0]].cg_position + CG_CYCLE_COUNT;
+        let start = disk.0.borrow().len();
+        writer.write_record(&ids[0], &[DecodedValue::Float(2.0)]).unwrap();
+        writer.write_record(&ids[1], &[DecodedValue::Float(1.0)]).unwrap();
+
+        let operations = &disk.0.borrow()[start..];
+        let find = |wanted: &dyn Fn(&Operation) -> bool| operations.iter().position(wanted);
+        let record = find(&|o| matches!(o, Operation::Write(_, b) if **b == 2f64.to_le_bytes())).unwrap();
+        let sync = find(&|o| matches!(o, Operation::Sync));
+        let counted = find(&|o| matches!(o, Operation::Write(at, _) if *at == count)).unwrap();
+        assert!(
+            sync.is_some_and(|sync| record < sync && sync < counted),
+            "counted before the sync"
+        );
+    }
 }
