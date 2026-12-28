@@ -12,6 +12,7 @@ use crate::parsing::record_decoder::{RecordDecoder, RecordParts, Sample};
 use crate::parsing::record_stream::{MAX_UNBACKED_RECORDS, unbacked_records_error};
 use crate::parsing::record_stream::{RecordSections, VlsdStream};
 use crate::parsing::source_info::SourceInfo;
+use crate::parsing::together::Column;
 
 /// High level handle for a single channel within a group.
 ///
@@ -233,6 +234,11 @@ impl<'a> Channel<'a> {
         })
     }
 
+    /// The group whose records hold this channel.
+    pub(crate) fn raw_channel_group(&self) -> &'a RawChannelGroup {
+        self.raw_channel_group
+    }
+
     /// Get the channel block (for internal use)
     #[doc(hidden)]
     pub fn block(&self) -> &ChannelBlock {
@@ -315,6 +321,40 @@ impl PreparedChannel<'_> {
             })?,
         }
         Ok(out)
+    }
+
+    /// The records that hold this channel's samples, unless it needs none, and
+    /// how to decode them.
+    pub(crate) fn stored(&self) -> Option<(&RecordSections<'_>, &RecordDecoder<'_>)> {
+        match &self.records {
+            Records::Unstored { .. } => None,
+            Records::Fixed(sections) | Records::Vlsd(sections, _) => Some((sections, &self.decoder)),
+        }
+    }
+
+    /// An empty column for the samples of `records` records.
+    pub(crate) fn column(&self, records: u64) -> Column {
+        match self.records {
+            Records::Vlsd(..) => Column::offsets(records),
+            _ => Column::values(records),
+        }
+    }
+
+    /// The samples in `column`, one of [`column`](Self::column) that was filled.
+    pub(crate) fn finish(&self, column: Column) -> Result<Vec<Option<DecodedValue>>, MdfError> {
+        match (column, &self.records) {
+            (Column::Values(values), _) => Ok(values),
+            (Column::Offsets(offsets), Records::Vlsd(_, stream)) => offsets
+                .into_iter()
+                .map(|offset| match offset {
+                    Some(offset) => self.decoder.decode_entry(&stream.entry(offset)?),
+                    None => Ok(None),
+                })
+                .collect(),
+            _ => Err(MdfError::InvalidFile(
+                "internal error: not a column of values".to_string(),
+            )),
+        }
     }
 
     /// Append the samples of the `count` records from position `first` on,

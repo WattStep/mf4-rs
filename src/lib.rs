@@ -52,6 +52,7 @@ pub mod parsing {
     pub(crate) mod record_decoder;
     pub(crate) mod record_stream;
     pub mod source_info;
+    pub(crate) mod together;
 }
 
 /// Reading a file that is mapped or in memory.

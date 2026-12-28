@@ -162,7 +162,7 @@ Severity as the reviewer gave it. *done* means fixed; *documented* means the beh
 
 | ID | Severity | Finding | Status |
 |---|---|---|---|
-| RES-1 | medium | Each channel of a group fetched the group again | done for `MdfIndex` |
+| RES-1 | medium | Each channel of a group fetched the group again | done |
 | RES-2 | medium | The last chunk was downloaded for every read | done |
 | RES-3 | medium | A time window fetched a compressed block per probe | done. In the new test: 106 fetches of 13 blocks before, at most two per block now |
 | RES-4 | low | Inflating a block took 3.3 times its size | done |
