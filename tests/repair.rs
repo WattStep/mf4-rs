@@ -6,7 +6,12 @@ mod common;
 
 use common::{pad8, put_u64, raw_block, u64_at};
 use mf4_rs::blocks::dz_block;
-use mf4_rs::{DataType, DecodedValue, FileLayout, Mdf, MdfError, MdfIndex, MdfWriter, RepairReport, repair_file};
+use mf4_rs::cut::cut_mdf_by_time;
+use mf4_rs::merge::merge_files;
+use mf4_rs::{
+    DataType, DecodedValue, FileLayout, Mdf, MdfError, MdfIndex, MdfWriter, RepairReport, repair_file,
+    to_column_oriented,
+};
 
 /// A path of this test's own: the tests run at the same time.
 fn tmp(name: &str) -> String {
@@ -125,6 +130,10 @@ fn repaired(path: &str) -> (String, RepairReport) {
     assert_eq!(&bytes[..8], b"MDF     ");
     assert_eq!(bytes[60..64], [0; 4]);
     FileLayout::from_file(&output).unwrap();
+    if common::is_unfinished(&std::fs::read(path).unwrap()) {
+        FileLayout::from_file(path).unwrap();
+        common::assert_opens_like(path, &output);
+    }
     let again = format!("{path}.again");
     let second = repair_file(&output, &again).unwrap();
     assert_eq!((second.records, second.recovered_records), (report.records, 0));
@@ -140,6 +149,9 @@ fn refused(bytes: &[u8]) -> MdfError {
     std::fs::write(&output, "old").unwrap();
     let error = repair_file(&input, &output).unwrap_err();
     assert_eq!(std::fs::read(&output).unwrap(), b"old");
+    if common::is_unfinished(bytes) {
+        assert!(Mdf::from_file(&input).is_err() && MdfIndex::from_file(&input).is_err());
+    }
     error
 }
 
@@ -905,7 +917,6 @@ fn files_of_other_recorders() {
     for (at, value, reason) in [
         (60, 0b10, "sample reductions"),
         (60, 0b1000, "sample reduction data"),
-        (60, 0b10_0000, "variable-length groups"),
         (60, 0b100_0000, "offsets"),
         (62, 1, "custom"),
     ] {
@@ -924,7 +935,7 @@ fn files_of_other_recorders() {
     put_u64(&mut two.bytes, first + 24, second);
     let error = refused(&two.bytes);
     assert!(
-        matches!(&error, MdfError::Unsupported(m) if m.contains("unsorted")),
+        matches!(&error, MdfError::Unsupported(m) if m.contains("record ids")),
         "{error}"
     );
 }
@@ -966,7 +977,7 @@ fn a_finished_file_is_copied() {
 
     // A column-oriented file is not looked into, unless it is cut off.
     let columns = tmp("columns.mf4");
-    mf4_rs::to_column_oriented(written("rows.mf4", 1, true, 500, true), &columns, &Default::default()).unwrap();
+    to_column_oriented(written("rows.mf4", 1, true, 500, true), &columns, &Default::default()).unwrap();
     assert_copied(&columns);
     let bytes = std::fs::read(&columns).unwrap();
     refused(&bytes[..bytes.len() - 100]);
@@ -990,10 +1001,30 @@ fn what_is_no_repairable_file_is_refused() {
     old[8..12].copy_from_slice(b"3.30");
     assert!(matches!(refused(&old), MdfError::FileVersioningError(_)));
     assert!(repair_file("/nonexistent/input.mf4", &tmp("none.mf4")).is_err());
-    // Readers still refuse a file that is not finished.
-    let live = live_file(false, false).save("not_finished.mf4");
-    assert!(matches!(Mdf::from_file(&live), Err(MdfError::FileIdentifierError(_))));
-    assert!(MdfIndex::from_file(&live).is_err());
+    // The flags of MDF 4.00 do not tell what is missing.
+    old[8..12].copy_from_slice(b"4.00");
+    old[28..30].copy_from_slice(&400u16.to_le_bytes());
+    assert!(refused(&old).to_string().contains("4.00"));
+}
+
+/// What cannot read such a file says what to do.
+#[test]
+fn tools_point_to_the_repair() {
+    let path = live_file(false, false).save("not_finished.mf4");
+    let bytes = std::fs::read(&path).unwrap();
+    let output = tmp("not_finished_out.mf4");
+    let mut reader = common::Bytes(bytes.clone());
+    let size = bytes.len() as u64;
+    for error in [
+        cut_mdf_by_time(&path, &output, 0.0, 1.0).unwrap_err(),
+        merge_files(&output, &path, &path).unwrap_err(),
+        to_column_oriented(&path, &output, &Default::default()).unwrap_err(),
+        MdfIndex::from_bytes(bytes).unwrap_err(),
+        MdfIndex::from_range_reader(&mut reader, size).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("repair_file"), "{error}");
+    }
+    assert!(std::fs::metadata(&output).is_err());
 }
 
 /// Repair the first `length` bytes for every one of `lengths`: an error, or a
@@ -1012,9 +1043,15 @@ fn check_cut(bytes: &[u8], groups: usize, with_text: bool, lengths: impl Iterato
             Ok(report) => report,
             Err(e) => {
                 assert!(length < metadata.unwrap(), "{length} of {} bytes: {e}", bytes.len());
+                if common::is_unfinished(&bytes[..length]) {
+                    assert!(Mdf::from_file(&path).is_err(), "{length} bytes: {e}");
+                }
                 continue;
             }
         };
+        if common::is_unfinished(bytes) {
+            common::assert_opens_like(&path, &output);
+        }
         let mdf = Mdf::from_file(&output).unwrap();
         let mut records = 0;
         for g in 0..groups.min(mdf.groups().unwrap().len()) {
@@ -1098,11 +1135,14 @@ fn damaged_bytes_never_panic() {
             let mut damaged = bytes.clone();
             put_u64(&mut damaged, at, value);
             std::fs::write(&path, &damaged).unwrap();
+            eprintln!("CASE {at} {value} {}", bytes.len());
             if repair_file(&path, &output).is_ok() {
                 assert!(std::fs::metadata(&output).unwrap().len() < 2 * bytes.len() as u64 + 1000);
-                if let Ok(mdf) = Mdf::from_file(&output) {
-                    let _ = mdf.groups().map(|g| g.len());
+                if common::is_unfinished(&damaged) {
+                    common::assert_opens_like(&path, &output);
                 }
+            } else {
+                assert!(!common::is_unfinished(&damaged) || Mdf::from_file(&path).is_err());
             }
         }
     }

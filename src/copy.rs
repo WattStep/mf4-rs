@@ -173,7 +173,7 @@ pub(crate) fn groups<'a>(mdf: &'a MdfFile, file: usize, operation: &str) -> Resu
                 .map(|c| c.data)
                 .collect();
             for signal in signals {
-                stored = stored.saturating_add(VlsdStream::new(&mdf.mmap, signal)?.copy_cost(&mut copied));
+                stored = stored.saturating_add(VlsdStream::new(&mdf.mmap[..], signal)?.copy_cost(&mut copied));
             }
             if !budget.take(stored) {
                 return Err(MdfError::Unsupported(format!(
@@ -193,7 +193,7 @@ impl Group<'_> {
         let channels = self.raw.raw_channels.iter().map(|c| &c.block);
         channels
             .filter(|c| is_vlsd(c) && c.bit_count < 64)
-            .map(|c| Ok((1 << c.bit_count, VlsdStream::new(&self.mdf.mmap, c.data)?.len())))
+            .map(|c| Ok((1 << c.bit_count, VlsdStream::new(&self.mdf.mmap[..], c.data)?.len())))
             .collect()
     }
 }
@@ -989,7 +989,7 @@ impl SignalUser {
 
 impl SignalCopy {
     fn stream<'a>(&self, group: &Group<'a>) -> Result<VlsdStream<'a>, MdfError> {
-        VlsdStream::new(&group.mdf.mmap, group.raw.raw_channels[self.channel].block.data)
+        VlsdStream::new(&group.mdf.mmap[..], group.raw.raw_channels[self.channel].block.data)
     }
 }
 

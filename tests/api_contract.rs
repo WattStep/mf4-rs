@@ -244,6 +244,7 @@ trait Reader {
     fn channel(&mut self, name: &str, group: GroupRef) -> Option<ChannelInfo>;
     fn channel_names(&mut self) -> Vec<String>;
     fn start_time_ns(&mut self) -> Option<u64>;
+    fn finalized(&mut self) -> bool;
     fn read(&mut self, name: &str, options: &ReadOptions) -> Result<Signal, MdfError>;
     fn read_many(&mut self, names: &[&str], options: &ReadOptions) -> Result<Vec<Signal>, MdfError>;
     fn values(&mut self, name: &str, options: &ReadOptions) -> Result<Vec<f64>, MdfError>;
@@ -270,6 +271,9 @@ macro_rules! impl_reader {
             }
             fn start_time_ns(&mut self) -> Option<u64> {
                 self.$meta().start_time_ns()
+            }
+            fn finalized(&mut self) -> bool {
+                self.$meta().finalized()
             }
             fn read(&mut self, name: &str, options: &ReadOptions) -> Result<Signal, MdfError> {
                 <$ty>::read(self, name, options)
@@ -371,6 +375,7 @@ fn every_reader_gives_the_same_answers() -> Result<(), MdfError> {
             Some(1_700_000_000_000_000_000),
             "{label}: start time"
         );
+        assert!(reader.finalized(), "{label}: finalized");
         assert_eq!(reader.channel("Nope", GroupRef::Any), None, "{label}: missing channel");
         assert_eq!(
             reader.attachments(),
@@ -775,6 +780,7 @@ fn dump(reader: &mut dyn Reader, scenario: &Value) -> Value {
     }
     canonical(serde_json::json!({
         "start_time_ns": reader.start_time_ns().map(|ns| ns.to_string()),
+        "finalized": reader.finalized(),
         "attachments": serde_json::to_value(reader.attachments()).unwrap(),
         "attachment_data": attachment_data,
         "channel_names": reader.channel_names(),

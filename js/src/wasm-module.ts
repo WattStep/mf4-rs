@@ -27,6 +27,7 @@ export interface WasmMdf {
   read(name: string, group: string | number | null | undefined, window: unknown): unknown;
   readMany(names: string[], group: string | number | null | undefined, window: unknown): unknown;
   startTimeNs(): bigint | undefined;
+  finalized(): boolean;
   values(name: string, group: string | number | null | undefined, window: unknown): Float64Array;
   timeRange(name: string, group?: string | number | null): unknown;
   conversion(name: string, group?: string | number | null): unknown;
@@ -81,6 +82,7 @@ export interface WasmMdfIndex {
   ): unknown;
   signalByteRanges(name: string, group?: string | number | null, withMaster?: boolean | null): unknown;
   startTimeNs(): bigint | undefined;
+  finalized(): boolean;
   conversionStep(
     name: string,
     group: string | number | null | undefined,

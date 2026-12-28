@@ -193,8 +193,10 @@ impl MdfIndex {
             Some(id) => h.id == id,
             None => h.id == "##DT" || h.id == "##DV",
         };
-        if id_ok && h.block_len >= 24 {
-            return Ok(h.block_len - 24);
+        // The header of a file that was not finalized can be out of date.
+        let block_len = if block.corrected { block.size } else { h.block_len };
+        if id_ok && block_len >= 24 {
+            return Ok(block_len - 24);
         }
         Err(MdfError::InvalidIndex(format!(
             "data block at offset {} is {} with length {} but the index expects an \
@@ -277,6 +279,13 @@ impl MdfIndex {
     ) -> Result<std::sync::Arc<[u8]>, MdfError> {
         let data =
             data.map_err(|e| e.within(format_args!("compressed data block at offset {:#x}", block.file_offset)))?;
+        if block.corrected {
+            // Only its first part is used.
+            let used = usize::try_from(Self::data_section_size(block)?).ok();
+            if let Some(used) = used.and_then(|used| data.get(..used)) {
+                return Ok(used.into());
+            }
+        }
         if (check.exact || block.is_compressed) && data.len() as u64 != Self::data_section_size(block)? {
             return Err(MdfError::InvalidIndex(format!(
                 "compressed data block at offset {} inflates to {} bytes but the index expects {} \

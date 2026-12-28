@@ -254,8 +254,119 @@ pub fn read_groups(file: Vec<u8>, behind: bool) -> Vec<Vec<f64>> {
 pub fn live(path: &str) -> Vec<Vec<f64>> {
     let file = std::fs::read(path).unwrap();
     assert!(is_marked(&file));
-    assert!(Mdf::from_file(path).is_err() && MdfIndex::from_file(path).is_err());
-    read_groups(as_finished(file), false)
+    let listed = read_groups(as_finished(file), false);
+    // Opening the file finds these, and maybe more that is not listed yet.
+    let opened = opened(path);
+    assert_eq!(opened.len(), listed.len());
+    for (opened, listed) in opened.iter().zip(&listed) {
+        assert_eq!(&opened[..listed.len()], listed);
+    }
+    listed
+}
+
+/// The values of channel `v` of each group of the unfinished file at `path`.
+fn opened(path: &str) -> Vec<Vec<f64>> {
+    let mdf = Mdf::from_file(path).unwrap();
+    let index = MdfIndex::from_file(path).unwrap();
+    assert!(!mdf.finalized() && !index.finalized());
+    (0..mdf.groups().unwrap().len())
+        .map(|position| {
+            let options = ReadOptions::new().group(position);
+            let values = mdf.values("v", &options).unwrap();
+            assert_eq!(index.values("v", &options).unwrap(), values);
+            values
+        })
+        .collect()
+}
+
+/// Whether the file starts like one that was not finalized.
+pub fn is_unfinished(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"UnFinMF ")
+}
+
+/// Whether two reads gave the same samples, or both an error.
+fn same(read: Result<Vec<mf4_rs::Signal>, MdfError>, expected: &Result<Vec<mf4_rs::Signal>, MdfError>) -> bool {
+    match (read, expected) {
+        (Ok(read), Ok(expected)) => read.iter().zip(expected).all(|(a, b)| {
+            let bits = |times: &[f64]| times.iter().map(|t| t.to_bits()).collect::<Vec<_>>();
+            bits(&a.timestamps) == bits(&b.timestamps)
+                && (a.values == b.values || format!("{:?}", a.values) == format!("{:?}", b.values))
+        }),
+        (read, expected) => read.is_err() && expected.is_err(),
+    }
+}
+
+/// Check that opening `input` gives what is in `output`, which `repair_file`
+/// made of it, or errors in the same places.
+pub fn assert_opens_like(input: &str, output: &str) {
+    let bytes = std::fs::read(input).unwrap();
+    let opened = [Mdf::from_file(input), Mdf::from_bytes(bytes.clone())];
+    let repaired = match Mdf::from_file(output) {
+        Ok(repaired) => repaired,
+        Err(_) => return assert!(opened.iter().all(Result::is_err), "{input} can be opened"),
+    };
+    assert!(repaired.finalized());
+    let opened = opened.map(|mdf| mdf.unwrap());
+    let groups = match repaired.groups() {
+        Ok(groups) => groups,
+        Err(_) => return assert!(opened.iter().all(|mdf| mdf.groups().is_err()), "groups of {input}"),
+    };
+    let marked = is_unfinished(&bytes);
+    for mdf in &opened {
+        assert_eq!(mdf.finalized(), !marked);
+        assert_eq!(mdf.groups().unwrap(), groups);
+    }
+    let indexes = match (MdfIndex::from_file(input), MdfIndex::from_file(output)) {
+        (Ok(index), Ok(expected)) => {
+            assert_eq!(index.finalized(), !marked);
+            assert_eq!(index.groups().unwrap(), groups);
+            let loaded = MdfIndex::from_json(&index.to_json().unwrap()).unwrap();
+            assert_eq!(loaded.finalized(), !marked);
+            assert_eq!(loaded.groups().unwrap(), groups);
+            let mut both = [index, loaded];
+            both.iter_mut().for_each(|index| index.set_source(input));
+            Some((both, expected))
+        }
+        (index, expected) => {
+            assert!(index.is_err() && expected.is_err(), "index of {input}");
+            None
+        }
+    };
+    let compare = |names: &[&str], options: &ReadOptions| {
+        let expected = repaired.read_many(names, options);
+        for mdf in &opened {
+            assert!(same(mdf.read_many(names, options), &expected), "{names:?} of {input}");
+        }
+        // For damaged data, an index can differ from `Mdf`.
+        let (indexes, by_index) = match &indexes {
+            Some((indexes, index)) => (&indexes[..], index.read_many(names, options)),
+            None => return expected,
+        };
+        for index in indexes {
+            assert!(
+                same(index.read_many(names, options), &by_index),
+                "{names:?} of an index of {input}"
+            );
+        }
+        if let (Ok(expected), Ok(_)) = (&expected, &by_index) {
+            assert!(
+                same(by_index, &Ok(expected.clone())),
+                "{names:?} of the index of {output}"
+            );
+        }
+        expected
+    };
+    for (position, group) in groups.iter().enumerate() {
+        let options = ReadOptions::new().group(position);
+        let names: Vec<_> = group.channels.iter().filter_map(|c| c.name.as_deref()).collect();
+        for name in &names {
+            if let Ok(all) = compare(&[name], &options) {
+                let records = all[0].values.len() as u64;
+                let _ = compare(&[name], &options.clone().records(records / 3, records / 2));
+            }
+        }
+        let _ = compare(&names, &options);
+    }
 }
 
 /// What a reader finds in the finished file at `path`.

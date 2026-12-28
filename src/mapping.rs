@@ -31,6 +31,13 @@ pub(crate) fn map(file: &File) -> Result<Mmap> {
     unsafe { Mmap::map(file) }
 }
 
+/// Map `file` as a private copy: what is written to it never reaches the file.
+/// Only the pages written to take memory.
+pub(crate) fn map_copy(file: &File) -> Result<MmapMut> {
+    // SAFETY: as in `map`.
+    unsafe { memmap2::MmapOptions::new().map_copy(file) }
+}
+
 /// Map `file` for writing.
 pub(crate) fn map_mut(file: &File) -> Result<MmapMut> {
     // SAFETY: as in `map`. The only user (`MmapWriter`) owns both the file

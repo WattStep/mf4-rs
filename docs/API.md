@@ -126,6 +126,7 @@ const lazySpeed = await index.read("Speed");               // range requests hap
 | `groups` | list of `GroupInfo` | Every channel group, in file order. |
 | `channel_names` | list of names | Every named channel across all groups (duplicates kept). |
 | `start_time_ns` | integer or nothing | Measurement start, nanoseconds since the Unix epoch. A file can say that it holds local time without a zone (as asammdf writes for a start time without one); that time is then given as if it were UTC. |
+| `finalized` | boolean | `false` for the file of a recording that crashed or is still running (see [Unfinalized files](#unfinalized-files)). An index keeps the answer. |
 | `group(name)` | `GroupInfo` or nothing | First group with that name. In a column-oriented file the per-signal groups of a source group are merged back into it, time channel first, so the answer matches the source file's. (Groups are merged when they share a time axis, or are untimed one-channel groups; two same-named source groups that share a time axis, or same-named untimed one-channel groups, therefore come back as one.) |
 | `channel(name, group?)` | `ChannelInfo` or nothing | First channel with that name; `group` (a name or a position, see `ReadOptions.group`) restricts the search. |
 
@@ -272,6 +273,27 @@ every method above works on it; the array's own name is not a channel. Arrays
 the mapping does not describe (CG / DG template storage, dynamic sizes,
 nested compositions) keep reading as a single channel.
 
+#### Unfinalized files
+
+A recording that crashed or is still running leaves a file that starts with
+`UnFinMF ` instead of `MDF     `; some loggers, such as the CANedge, never
+finalize theirs. `Mdf` and `MdfIndex.from_file` open such a file, and `finalized`
+is then `false`. They work out what is missing (record counts, the length of
+the last block, the end of the block list) in memory and never change the file:
+it reads exactly like the output of `repair_file`, which describes what can be
+lost. Of a recording that is still running, they show what was written when it
+was opened.
+
+- An index stores the corrected values, and `finalized`. Versions of mf4-rs
+  that do not know them cannot load such an index if block lengths were
+  corrected.
+- `MdfIndex` from a URL, bytes or a range reader (in TypeScript every
+  `MdfIndex`), cut, merge and the column converter refuse the file with an error
+  that names `repair_file`.
+- A file that is unfinished in another way, which its flags tell, is refused by
+  all of them, and so is an unfinalized MDF 4.00 file, whose version has no such
+  flags.
+
 **Unsorted files.** Data loggers often store the records of all channel groups
 in one stream. `Mdf` and `MdfIndex.from_file` sort them while reading, which
 takes one pass over all data: `Mdf` makes it on the first read of such data,
@@ -412,8 +434,9 @@ Until `finalize()` a file is marked as unfinalized (it starts with `UnFinMF `
 instead of `MDF     `). Its records become readable at every full block (4 MB
 of a group's records) and at every `flush()`: until then they are in memory or
 not listed in the file. Programs that open unfinalized files, such as asammdf,
-see the records up to that point. `Mdf`, `MdfIndex` and the file tools refuse
-such a file; `repair_file` turns the file of a crashed recording into a
+see the records up to that point, and so do `Mdf` and `MdfIndex`
+(see [Unfinalized files](#unfinalized-files)). Cut, merge and the column
+converter refuse such a file; `repair_file` turns the file of a crashed recording into a
 finished one.
 
 - `flush()` protects against a crash of the program, `flush(sync)` also

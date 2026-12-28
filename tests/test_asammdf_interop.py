@@ -711,12 +711,9 @@ def test_asammdf_reads_file_being_written():
                 assert asammdf_count(path, what) == done, what
                 with open(path, "rb") as f:
                     assert f.read() == before, f"{what}: asammdf changed the file"
-                try:
-                    mf4_rs.Mdf.from_file(path)
-                except mf4_rs.MdfException:
-                    pass
-                else:
-                    raise AssertionError(f"{what}: Mdf opened an unfinalized file")
+                for reader in (mf4_rs.Mdf.from_file(path), mf4_rs.MdfIndex.from_file(path)):
+                    assert not reader.finalized, what
+                    assert reader.groups[0].record_count == done, what
             write_recording(w, g, done, 6_000)
             w.finalize()
             assert asammdf_count(path, what) == 6_000, what
@@ -839,10 +836,11 @@ def test_mdf_400_files():
 FRAMES = 2_000
 
 
-def logger_file(path):
+def logger_file(path, finalized=True):
     """A file laid out like that of a CAN logger: one data group with the
     records of three channel groups, one of which holds the data bytes of the
-    frames. The channels of a frame are members of a structure."""
+    frames. The channels of a frame are members of a structure. If it is not
+    finalized, counts and lengths are missing, as in the files of a CANedge."""
     out = bytearray(168)
 
     def block(kind, links, data):
@@ -860,6 +858,8 @@ def logger_file(path):
         return block(b"##CN", [following, members, text(name), 0, 0, data, 0, 0], fields)
 
     def group(following, record_id, count, flags, size, name="", first=0):
+        if not finalized:
+            count, size = 0, 0 if flags else size
         fields = struct.pack("<QQHH4xII", record_id, count, flags, 0, size, 0)
         return block(b"##CG", [following, first, text(name) if name else 0, 0, 0, 0], fields)
 
@@ -890,6 +890,10 @@ def logger_file(path):
     struct.pack_into("<Q", out, dg + 40, data)
     struct.pack_into("<8s8s8s4xH30xHH", out, 0, b"MDF     ", b"4.11    ", b"logger", 411, 0, 0)
     struct.pack_into("<4s4xQQ6Q32x", out, 64, b"##HD", 104, 6, dg, history, 0, 0, 0, 0)
+    if not finalized:
+        struct.pack_into("<8s", out, 0, b"UnFinMF ")
+        struct.pack_into("<H", out, 60, 0x25)
+        struct.pack_into("<Q", out, data + 8, 24)
     with open(path, "wb") as f:
         f.write(out)
 
@@ -922,17 +926,27 @@ def same_as_asammdf(path, readers):
 
 
 def test_unsorted_logger_file():
-    """An unsorted file reads as asammdf reads it."""
+    """An unsorted file reads as asammdf reads it, finalized or not."""
     path = tmp("logger")
-    try:
-        logger_file(path)
+    for finalized in (True, False):
+        try:
+            logger_file(path, finalized)
+            readers = [mf4_rs.Mdf.from_file(path), mf4_rs.MdfIndex.from_file(path)]
+            assert same_as_asammdf(path, readers) == 10
+            for reader in readers:
+                assert reader.finalized == finalized
+                data = reader.read("CAN_DataFrame.DataBytes").values
+                assert [len(d) for d in data] == [i % 9 for i in range(FRAMES)]
+        finally:
+            cleanup(path)
+
+
+def test_real_logger_file():
+    """A CANedge file, if MF4_RS_LOGGER_FILE gives its path."""
+    path = os.environ.get("MF4_RS_LOGGER_FILE")
+    if path:
         readers = [mf4_rs.Mdf.from_file(path), mf4_rs.MdfIndex.from_file(path)]
-        assert same_as_asammdf(path, readers) == 10
-        for reader in readers:
-            data = reader.read("CAN_DataFrame.DataBytes").values
-            assert [len(d) for d in data] == [i % 9 for i in range(FRAMES)]
-    finally:
-        cleanup(path)
+        assert same_as_asammdf(path, readers) > 0
 
 
 if __name__ == "__main__":
@@ -961,6 +975,7 @@ if __name__ == "__main__":
         ("file of a killed process", test_file_of_killed_process),
         ("MDF 4.00 files", test_mdf_400_files),
         ("unsorted logger file", test_unsorted_logger_file),
+        ("real logger file", test_real_logger_file),
         ("performance: write", test_performance_write),
         ("performance: read", test_performance_read),
     ]

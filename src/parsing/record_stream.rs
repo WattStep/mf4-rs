@@ -11,11 +11,12 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
-use crate::blocks::common::{BlockHeader, BlockParse, bytes_from, check_stored_lengths, data_body};
+use crate::blocks::common::{BlockHeader, BlockParse, check_stored_lengths, data_body};
 use crate::blocks::data_block::DataBlock;
 use crate::blocks::data_list_block::DataListBlock;
 use crate::blocks::dz_block::{DzBlock, HeaderListBlock, InflatedAhead, MAX_DEFLATE_RATIO};
 use crate::error::MdfError;
+use crate::parsing::correction::FileView;
 use crate::parsing::interleaved::{Feed, Interleaved};
 
 /// Most records read at once from a group whose count no stored data
@@ -80,8 +81,8 @@ pub(crate) struct Zipped<'a> {
 impl<'a> Section<'a> {
     /// The data block at `addr`: one with an id in `ids` (`"##DT"`, …), or a
     /// `##DZ` block replacing one of them.
-    pub(crate) fn at(mmap: &'a [u8], addr: u64, ids: &[&str]) -> Result<Self, MdfError> {
-        let bytes = bytes_from(mmap, addr, 24)?;
+    pub(crate) fn at(file: impl Into<FileView<'a>>, addr: u64, ids: &[&str]) -> Result<Self, MdfError> {
+        let bytes = file.into().bytes_from(addr, 24)?;
         let header = BlockHeader::from_bytes(bytes)?;
         if header.id == "##DZ" {
             let block = DzBlock::from_bytes(bytes)?;
@@ -645,7 +646,8 @@ pub(crate) struct VlsdStream<'a> {
 
 impl<'a> VlsdStream<'a> {
     /// Locate the signal data a VLSD channel's `data` link points at.
-    pub(crate) fn new(mmap: &'a [u8], data_addr: u64) -> Result<Self, MdfError> {
+    pub(crate) fn new(file: impl Into<FileView<'a>>, data_addr: u64) -> Result<Self, MdfError> {
+        let file = file.into();
         let mut stream = VlsdStream {
             fragments: Vec::new(),
             starts: Vec::new(),
@@ -659,17 +661,17 @@ impl<'a> VlsdStream<'a> {
                     "cycle detected in VLSD data chain at address {next:#x}"
                 )));
             }
-            let at = bytes_from(mmap, next, 24)?;
+            let at = file.bytes_from(next, 24)?;
             match BlockHeader::from_bytes(at)?.id.as_str() {
                 "##SD" | "##DZ" => {
-                    stream.push(Section::at(mmap, next, &["##SD"])?);
+                    stream.push(Section::at(file, next, &["##SD"])?);
                     next = 0;
                 }
                 "##DL" => {
                     let list = DataListBlock::from_bytes(at)?;
                     for &fragment in &list.data_links {
                         if fragment != 0 {
-                            stream.push(Section::at(mmap, fragment, &["##SD"])?);
+                            stream.push(Section::at(file, fragment, &["##SD"])?);
                         }
                     }
                     next = list.next;
@@ -683,12 +685,11 @@ impl<'a> VlsdStream<'a> {
                 }
             }
         }
-        check_stored_lengths(stream.fragments.iter().map(Section::stored_len), mmap.len() as u64)?;
+        check_stored_lengths(stream.fragments.iter().map(Section::stored_len), file.data.len() as u64)?;
         Ok(stream)
     }
 
     /// The stream made of `sections`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_sections(sections: Vec<Section<'a>>) -> Self {
         let mut stream = VlsdStream {
             fragments: Vec::with_capacity(sections.len()),
@@ -701,7 +702,6 @@ impl<'a> VlsdStream<'a> {
 
     /// Whether the entry at virtual `offset` lies within the stream. The
     /// length of an entry in compressed data is not checked, only that it has one.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_entry(&self, offset: u64) -> bool {
         offset.checked_add(4).is_some_and(|end| end <= self.len)
             && (!self.is_uncompressed() || self.entry(offset).is_ok())

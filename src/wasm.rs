@@ -437,6 +437,12 @@ impl WasmMdf {
         self.mdf.start_time_ns()
     }
 
+    /// Whether the file was finalized; `false` when its recording crashed or
+    /// is still running.
+    pub fn finalized(&self) -> bool {
+        self.mdf.finalized()
+    }
+
     /// The resolved conversion of channel `name` (`ConversionInfo`), or `null`.
     #[wasm_bindgen(js_name = conversion)]
     pub fn conversion(&self, name: &str, group: JsValue) -> Result<JsValue, JsError> {
@@ -643,6 +649,12 @@ impl WasmMdfIndex {
     #[wasm_bindgen(js_name = startTimeNs)]
     pub fn start_time_ns(&self) -> Option<u64> {
         self.index.start_time_ns
+    }
+
+    /// Whether the file was finalized; `false` when its recording crashed or
+    /// is still running.
+    pub fn finalized(&self) -> bool {
+        self.index.finalized()
     }
 
     /// One step of resolving the conversion of `name` from caller-fetched

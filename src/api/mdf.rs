@@ -205,7 +205,7 @@ impl Mdf {
     /// Not available on `wasm32-unknown-unknown`; use [`from_bytes`](Self::from_bytes) instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_file(path: &str) -> Result<Self, MdfError> {
-        let raw = MdfFile::parse_from_file(path)?;
+        let raw = MdfFile::open_file(path)?;
         Ok(Mdf {
             raw,
             lookup: OnceLock::new(),
@@ -214,7 +214,7 @@ impl Mdf {
 
     /// Parse an MDF 4 file from an owned byte buffer.
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, MdfError> {
-        let raw = MdfFile::parse_from_bytes(data)?;
+        let raw = MdfFile::open_bytes(data)?;
         Ok(Mdf {
             raw,
             lookup: OnceLock::new(),
@@ -300,6 +300,13 @@ impl Mdf {
     pub fn start_time_ns(&self) -> Option<u64> {
         let abs_time = self.raw.header.abs_time;
         if abs_time == 0 { None } else { Some(abs_time) }
+    }
+
+    /// Whether the file was finalized. If not, because the recording crashed
+    /// or is still running, it was completed in memory: it reads like the file
+    /// that [`repair_file`](crate::repair_file) makes of it.
+    pub fn finalized(&self) -> bool {
+        self.raw.correction.is_none()
     }
 
     // ----- data -----------------------------------------------------------
@@ -695,7 +702,10 @@ impl Mdf {
     ///
     /// Useful for debugging or analysing on-disk structure.
     pub fn file_layout(&self) -> Result<FileLayout, MdfError> {
-        FileLayout::from_bytes(&self.raw.mmap)
+        match &self.raw.correction {
+            Some(correction) => FileLayout::from_bytes(&correction.undone(&self.raw.mmap)),
+            None => FileLayout::from_bytes(&self.raw.mmap),
+        }
     }
 
     // ----- Rust-only block access ----------------------------------------

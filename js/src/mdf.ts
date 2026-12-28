@@ -77,6 +77,15 @@ export class Mdf {
     return this.#wasm.startTimeNs();
   }
 
+  /**
+   * Whether the file was finalized. `false` for the file of a recording that
+   * crashed or is still running: it reads like the finished file that
+   * `repair_file` (Rust and Python) makes of it.
+   */
+  finalized(): boolean {
+    return this.#wasm.finalized();
+  }
+
   /** Metadata of the first channel group named `name`, or `undefined`. */
   group(name: string): GroupInfo | undefined {
     return this.#wasm.group(name) as GroupInfo | undefined;

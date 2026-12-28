@@ -388,6 +388,13 @@ class Mdf:
         ``None`` if the file header does not record one.
         """
     @property
+    def finalized(self) -> builtins.bool:
+        r"""
+        Whether the file was finalized. ``False`` for the file of a recording
+        that crashed or is still running: it reads like the file that
+        :py:func:`repair_file` makes of it.
+        """
+    @property
     def attachments(self) -> builtins.list[AttachmentInfo]:
         r"""
         Every file attachment (``##AT`` block), in file order. Reads no
@@ -561,6 +568,13 @@ class MdfIndex:
         r"""
         Measurement start time in nanoseconds since the Unix epoch, or
         ``None`` if the file header does not record one.
+        """
+    @property
+    def finalized(self) -> builtins.bool:
+        r"""
+        Whether the file was finalized. ``False`` for the file of a recording
+        that crashed or is still running: it reads like the file that
+        :py:func:`repair_file` makes of it.
         """
     @property
     def file_size(self) -> builtins.int:
@@ -768,7 +782,7 @@ class MdfWriter:
     :py:meth:`finish_data_block` → :py:meth:`finalize`.
     
     The file is marked as unfinalized until :py:meth:`finalize`: ``Mdf`` and
-    ``MdfIndex`` refuse it, while programs such as asammdf read the records up
+    ``MdfIndex.from_file`` open it nevertheless, and programs such as asammdf read the records up
     to the last :py:meth:`flush` or full block (4 MB of a group's records).
     :func:`repair_file` finishes the file of a recording that crashed.
     

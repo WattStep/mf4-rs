@@ -11,7 +11,7 @@
   "classes": {
     "Mdf": {
       "constructors": ["from_file", "from_bytes", "from_url"],
-      "accessors": ["groups", "channel_names", "start_time_ns", "attachments"],
+      "accessors": ["groups", "channel_names", "start_time_ns", "finalized", "attachments"],
       "methods": [
         "group", "channel", "read", "read_many", "values", "time_range", "conversion", "attachment_data",
         "file_layout"
@@ -25,7 +25,7 @@
     },
     "MdfIndex": {
       "constructors": ["from_file", "from_bytes", "from_url", "from_json", "load"],
-      "accessors": ["groups", "channel_names", "start_time_ns", "attachments", "file_size", "source"],
+      "accessors": ["groups", "channel_names", "start_time_ns", "finalized", "attachments", "file_size", "source"],
       "methods": [
         "to_json", "save", "validate", "set_source",
         "group", "channel", "read", "read_many", "values", "time_range", "conversion", "attachment_data",

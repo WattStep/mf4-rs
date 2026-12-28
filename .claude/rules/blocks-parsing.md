@@ -63,6 +63,14 @@ Many files use `record_id_len = 0`, but non-zero ids must be handled (several ch
 - An `IndexedChannelGroup` of an unsorted data group is saved without `data_blocks`, on purpose: older versions then refuse the index. `Serialize` is written by hand for this; it names every field
 - Refused (`interleaved::not_in_index`, `copy::groups`): index builds other than `from_file`, URL and fragment reads of such an index, `byte_ranges`, cut, merge, `RawDataGroup::data_blocks`, `RawChannel::records`
 
+### Files that were not finalized
+
+`MdfFile::open_file` / `open_bytes` (only for `Mdf` and what builds on it) complete an `UnFinMF ` file in memory. `parsing/unfinished.rs::plan` is the same that `repair_file` uses, so **opening a file and opening its repaired copy must give the same data**; `common::assert_opens_like` checks it for every case in `tests/repair.rs`, damaged ones included. Never correct anything in only one of the two.
+
+- `parsing/correction.rs`: `Correction::apply` writes the patches into a private copy-on-write map (never into the file), ending with the `MDF     ` mark. New blocks (lists, shortened `##DZ`) are not in the map: block chains are read through `FileView` (`RawDataGroup::view`), which finds them behind the kept bytes. Follow data block links only through it
+- The index holds the real file offsets with the corrected sizes. `DataBlockInfo.corrected` marks blocks whose header in the file says otherwise (`checked_block` then trusts the index), and they are saved as `corrected_blocks`, so that older versions refuse the index
+- `MdfFile::parse_from_file` and `IdentificationBlock::from_bytes` refuse such files; cut, merge, the converter and range-reader builds rely on that
+
 ## VLSD
 
 Channels with `channel_type == 1` and a non-zero `data` field store variable-length values in `##SD` (SignalDataBlock) or `##DL`→`##SD` chains. Each VLSD entry is `[u32 length][value bytes]`; each record's fixed-length field (64 bits) holds the offset of its entry in the virtual stream. Readers **follow that offset** (entries may be shared, reordered, or present for invalid records) and honour per-record invalidation bits — `Mdf` (`VlsdStream`), `RawChannel::records()` and `MdfIndex` alike.

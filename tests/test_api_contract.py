@@ -451,6 +451,7 @@ def dump(reader):
     start = reader.start_time_ns
     return canonical({
         "start_time_ns": None if start is None else str(start),
+        "finalized": reader.finalized,
         "attachments": [info(a, "AttachmentInfo") for a in reader.attachments],
         "attachment_data": attachment_data,
         "channel_names": reader.channel_names,

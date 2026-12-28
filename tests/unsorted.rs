@@ -21,11 +21,28 @@ fn variants() -> Vec<Logger> {
             });
         }
     }
+    // Not finalized: opened as if they were.
+    for i in 0..all.len() {
+        let Logger {
+            id_len,
+            block,
+            compressed,
+            ..
+        } = all[i];
+        all.push(Logger {
+            id_len,
+            block,
+            compressed,
+            open: true,
+            ..Default::default()
+        });
+    }
     // Several places to start from, and runs decoded on several cores.
-    for compressed in [false, true] {
+    for (compressed, open) in [(true, false), (false, true)] {
         all.push(Logger {
             block: 300_001,
             compressed,
+            open,
             frames: 25_000,
             ..Default::default()
         });
@@ -93,6 +110,9 @@ impl Readers {
 fn every_reader_sorts_the_records() -> Result<(), MdfError> {
     for (i, file) in variants().iter().enumerate() {
         let readers = Readers::new(&format!("unsorted_{i}.mf4"), file.build())?;
+        assert_eq!(readers.mdf.finalized(), !file.open);
+        assert_eq!(readers.index.finalized(), !file.open);
+        assert_eq!(readers.loaded.finalized(), !file.open);
         // The groups that only hold texts are not shown.
         let names: Vec<_> = readers.mdf.groups()?.into_iter().map(|g| g.name.unwrap()).collect();
         assert_eq!(names, ["CAN", "LIN", "Empty"]);
@@ -170,6 +190,65 @@ fn a_cut_off_last_record_is_left_out() -> Result<(), MdfError> {
     Ok(())
 }
 
+/// A file that was not finalized gives the frames whose texts are there too,
+/// wherever it ends.
+#[test]
+fn an_unfinished_file_that_ends_anywhere() -> Result<(), MdfError> {
+    let file = Logger {
+        frames: 6,
+        open: true,
+        ..Default::default()
+    };
+    let records = file.records();
+    let bytes = file.build();
+    let start = bytes.len() - records.concat().len();
+    for cut in start..=bytes.len() {
+        for zeros in [0, 1, 100] {
+            let mut end = start;
+            let mut counts = [0; 5];
+            for record in &records {
+                end += record.len();
+                if end > cut {
+                    break;
+                }
+                counts[record[0] as usize] += 1;
+            }
+            let mut input = bytes[..cut].to_vec();
+            input.resize(cut + zeros, 0);
+            let what = format!("{} bytes and {zeros} zeros", cut - start);
+            let Ok(readers) = Readers::new("unfinished_anywhere.mf4", input) else {
+                // Zeros that complete a length make what follows look like ids.
+                assert!(zeros > 0, "{what}");
+                continue;
+            };
+            let [_, frames, datas, lins, notes] = counts;
+            // With no text at all, the frames are kept without.
+            let whole = if datas == 0 {
+                frames.min(notes)
+            } else {
+                frames.min(datas).min(notes)
+            };
+            let names = ["Time", "ID", "Data", "Note", "Checked"];
+            let signals = readers.read_many(&names, &options("CAN"))?;
+            if zeros > 0 {
+                // Zeros can complete the last record, or cost it its text.
+                assert!(signals[0].values.len() + 1 >= whole, "{what}");
+                continue;
+            }
+            for signal in &signals {
+                match signal.name == "Data" && datas == 0 {
+                    true => assert_eq!(signal.values, vec![None; whole], "{what}"),
+                    false => assert_eq!(signal.values, expected("CAN", &signal.name, whole), "{what}"),
+                }
+            }
+            let info = readers.mdf.group("CAN")?.unwrap();
+            assert_eq!(info.record_count, whole as u64);
+            assert_eq!(readers.mdf.values("Value", None)?.len(), lins, "{what}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn damaged_records() -> Result<(), MdfError> {
     let file = Logger::default();
@@ -209,9 +288,12 @@ fn damaged_records() -> Result<(), MdfError> {
     let mdf = Mdf::from_bytes(file.build_from(&long))?;
     assert!(mdf.read("ID", None)?.values.is_empty());
     // Changed bytes give an error or other values, but never a panic.
-    let bytes = file.build();
-    for at in 168..bytes.len().min(6000) {
-        for value in [0, 0xff] {
+    let unfinished = Logger {
+        open: true,
+        ..Default::default()
+    };
+    for bytes in [file.build(), unfinished.build()] {
+        for (at, value) in (168..bytes.len().min(6000)).flat_map(|at| [(at, 0), (at, 0xff)]) {
             let mut bytes = bytes.clone();
             bytes[at] = value;
             if let Ok(mdf) = Mdf::from_bytes(bytes) {

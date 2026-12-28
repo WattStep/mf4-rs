@@ -216,6 +216,7 @@
       }
     }
   },
+  "finalized": true,
   "groups": [
     {
       "channel_names": [

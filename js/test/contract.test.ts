@@ -437,6 +437,7 @@ type AnyReader = {
   groups(): unknown;
   channelNames(): string[];
   startTimeNs(): bigint | undefined;
+  finalized(): boolean;
   channel(name: string, group?: string | number | null): unknown;
   read(name: string, options?: ReadOptions): Signal | Promise<Signal>;
   readMany(names: string[], options?: ReadOptions): Signal[] | Promise<Signal[]>;
@@ -481,6 +482,7 @@ async function dump(reader: AnyReader): Promise<Json> {
   }
   return canonical({
     startTimeNs: reader.startTimeNs()?.toString(),
+    finalized: reader.finalized(),
     attachments: reader.attachments(),
     attachmentData,
     channelNames: reader.channelNames(),

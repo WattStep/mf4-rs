@@ -152,6 +152,13 @@ impl IdentificationBlock {
                 ));
             }
         };
+        if file_identifier == UNFINALIZED_ID {
+            return Err(MdfError::Unsupported(
+                "the file was not finalized (its recording crashed or is still running); \
+                 `repair_file` makes a finished file of it"
+                    .to_string(),
+            ));
+        }
         if file_identifier != FINALIZED_ID {
             return Err(MdfError::FileIdentifierError(file_identifier));
         }
@@ -178,8 +185,7 @@ impl IdentificationBlock {
 
     /// [`from_bytes`](Self::from_bytes) that also accepts the mark of a file
     /// that was not finalized (`UnFinMF `). Returns whether the file is marked
-    /// as finished. Only for the repair: readers must refuse such a file.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// as finished. Only for those who can complete such a file.
     pub(crate) fn from_unfinalized_bytes(bytes: &[u8]) -> Result<(Self, bool), MdfError> {
         let Some(rest) = bytes.strip_prefix(b"UnFinMF ") else {
             return Self::from_bytes(bytes).map(|id| (id, true));

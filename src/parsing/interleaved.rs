@@ -149,6 +149,8 @@ pub(crate) struct Scan<'f> {
     /// The length of the stream. A record that would go beyond it, and all
     /// after it, are left out: the recording was cut off.
     total: u64,
+    /// No record starts from here on.
+    written: u64,
     /// The start of a record that continues in the next section.
     carry: Vec<u8>,
     cut_off: bool,
@@ -160,6 +162,7 @@ impl<'f> Scan<'f> {
             framing,
             at,
             total,
+            written: total,
             carry: Vec::new(),
             cut_off: false,
         }
@@ -174,7 +177,7 @@ impl<'f> Scan<'f> {
         while !self.cut_off {
             let carried = !self.carry.is_empty();
             let bytes = if carried { &self.carry[..] } else { section };
-            if bytes.is_empty() {
+            if bytes.is_empty() || self.at >= self.written {
                 break;
             }
             let (needed, record) = match self.framing.next(bytes)? {
@@ -211,11 +214,12 @@ impl<'f> Scan<'f> {
 
 impl Interleaved {
     /// Find the records of `groups` (id, bytes after it, whether they are
-    /// texts) in a stream of `total` bytes, which `read` passes on.
+    /// texts) in a stream of `total` bytes, which `read` passes on. Records
+    /// start only in the first `written` ones.
     pub(crate) fn locate(
         id_len: u8,
         groups: &[(u64, u64, bool)],
-        total: u64,
+        (total, written): (u64, u64),
         read: impl FnOnce(u64, u64, Feed<'_>) -> Result<(), MdfError>,
     ) -> Result<Self, MdfError> {
         let framing = Framing::new(id_len, groups.iter().copied())?;
@@ -226,6 +230,7 @@ impl Interleaved {
         let mut marks: Vec<Mark> = Vec::new();
         let mut next_mark = 0;
         let mut scan = Scan::new(&framing, 0, total);
+        scan.written = written;
         read(0, total, &mut |section| {
             scan.feed(section, |record| {
                 if record.at >= next_mark {
@@ -292,6 +297,30 @@ impl Interleaved {
 
     pub(crate) fn group(&self, position: usize) -> Result<&GroupRecords, MdfError> {
         self.groups.get(position).ok_or_else(broken)
+    }
+
+    /// Where the last whole record ends.
+    pub(crate) fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Length of the records of group `position`, with their ids.
+    pub(crate) fn record_length(&self, position: usize) -> Result<usize, MdfError> {
+        Ok(self.id_len as usize + self.group(position)?.size as usize)
+    }
+
+    /// Leave out all but the first `records` records of group `position`, not
+    /// one of texts. Returns how many bytes that are.
+    pub(crate) fn keep(&mut self, position: usize, records: u64) -> u64 {
+        let Some(group) = self.groups.get_mut(position).filter(|g| g.records > records) else {
+            return 0;
+        };
+        let left_out = group.records - records;
+        (group.records, group.bytes) = (records, records * group.size);
+        for mark in &mut self.marks {
+            mark.before[position] = mark.before[position].min(group.bytes);
+        }
+        left_out * (u64::from(self.id_len) + group.size)
     }
 
     /// Call `f` with the bytes `[from, to)` of the stream of group `position`,

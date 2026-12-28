@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::blocks::{
-    common::{BlockHeader, BlockParse, bytes_from, check_stored_lengths},
+    common::{BlockHeader, BlockParse, check_stored_lengths},
     data_block::DataBlock,
     data_group_block::DataGroupBlock,
     data_list_block::DataListBlock,
@@ -9,6 +9,7 @@ use crate::blocks::{
     list_data_block::ListDataBlock,
 };
 use crate::error::MdfError;
+use crate::parsing::correction::{Correction, FileView};
 use crate::parsing::interleaved::{Feed, Interleaved};
 use crate::parsing::raw_channel_group::RawChannelGroup;
 use crate::parsing::record_stream::{RecordSections, Section};
@@ -33,6 +34,8 @@ pub struct RawDataGroup {
     /// Of an unsorted data group: where the records of each channel group
     /// are, found on the first read.
     places: OnceLock<Result<Arc<Interleaved>, MdfError>>,
+    /// Of a file that was not finalized.
+    correction: Option<Arc<Correction>>,
 }
 impl RawDataGroup {
     pub fn new(block: DataGroupBlock, channel_groups: Vec<RawChannelGroup>) -> Self {
@@ -40,6 +43,24 @@ impl RawDataGroup {
             block,
             channel_groups,
             places: OnceLock::new(),
+            correction: None,
+        }
+    }
+
+    /// The data group at `addr` of a file that was not finalized.
+    pub(crate) fn corrected(mut self, addr: u64, correction: Option<&Arc<Correction>>) -> Self {
+        if let Some(places) = correction.and_then(|c| c.places(addr)) {
+            self.places = OnceLock::from(Ok(places));
+        }
+        self.correction = correction.cloned();
+        self
+    }
+
+    /// The file `mmap`, with what is not in it if it was not finalized.
+    pub(crate) fn view<'a>(&'a self, mmap: &'a [u8]) -> FileView<'a> {
+        FileView {
+            data: mmap,
+            correction: self.correction.as_deref(),
         }
     }
 
@@ -83,7 +104,13 @@ impl RawDataGroup {
                 .collect();
             let stream = RecordSections::new(blocks.to_vec(), 1);
             let read = |from, to, f: Feed<'_>| stream.for_each_span(1, from, to, f);
-            Interleaved::locate(self.block.record_id_len, &groups, stream.bytes(), read).map(Arc::new)
+            Interleaved::locate(
+                self.block.record_id_len,
+                &groups,
+                (stream.bytes(), stream.bytes()),
+                read,
+            )
+            .map(Arc::new)
         };
         match self.places.get_or_init(find) {
             Ok(places) => Ok(places.clone()),
@@ -95,7 +122,7 @@ impl RawDataGroup {
     /// one continuous stream across all data blocks: records split between
     /// two blocks of a `##DL` list are reassembled.
     pub(crate) fn record_sections<'a>(
-        &self,
+        &'a self,
         cg: &RawChannelGroup,
         mmap: &'a [u8],
     ) -> Result<RecordSections<'a>, MdfError> {
@@ -216,7 +243,7 @@ impl RawDataGroup {
     ///
     /// So are the blocks of an unsorted data group, which hold the records of
     /// several channel groups.
-    pub fn data_blocks<'a>(&self, mmap: &'a [u8]) -> Result<Vec<DataBlock<'a>>, MdfError> {
+    pub fn data_blocks<'a>(&'a self, mmap: &'a [u8]) -> Result<Vec<DataBlock<'a>>, MdfError> {
         self.refuse_unsorted("data_blocks()")?;
         self.storage(mmap)?
             .0
@@ -249,7 +276,8 @@ impl RawDataGroup {
     ///
     /// Compressed `##DZ` blocks (reached directly or through a `##HL` list)
     /// stand in for the block they replace; they are inflated on first use.
-    pub(crate) fn storage<'a>(&self, mmap: &'a [u8]) -> Result<(Vec<Section<'a>>, Invalidation<'a>), MdfError> {
+    pub(crate) fn storage<'a>(&'a self, mmap: &'a [u8]) -> Result<(Vec<Section<'a>>, Invalidation<'a>), MdfError> {
+        let file = self.view(mmap);
         let mut collected_blocks = Vec::new();
         let mut invalidation = Invalidation::Inline;
 
@@ -263,7 +291,7 @@ impl RawDataGroup {
                     current_block_address
                 )));
             }
-            let block = bytes_from(mmap, current_block_address, 24)?;
+            let block = file.bytes_from(current_block_address, 24)?;
             let block_header = BlockHeader::from_bytes(block)?;
             // An ##LD chain continues with ##LD blocks only: a ##DT/##DL here
             // would be framed without its inline invalidation bytes.
@@ -277,7 +305,7 @@ impl RawDataGroup {
             match block_header.id.as_str() {
                 "##DT" | "##DV" | "##DZ" => {
                     // Single contiguous data block
-                    collected_blocks.push(Section::at(mmap, current_block_address, &["##DT", "##DV"])?);
+                    collected_blocks.push(Section::at(file, current_block_address, &["##DT", "##DV"])?);
                     // No list to follow, we’re done
                     current_block_address = 0;
                 }
@@ -315,7 +343,7 @@ impl RawDataGroup {
                                         .to_string(),
                                 ));
                             }
-                            di.push(Section::at(mmap, addr, &["##DI"])?);
+                            di.push(Section::at(file, addr, &["##DI"])?);
                         }
                     } else {
                         // Like the index and the converter: only lists that
@@ -335,7 +363,7 @@ impl RawDataGroup {
                                 "##LD with a NIL data block link is not supported".to_string(),
                             ));
                         }
-                        collected_blocks.push(Section::at(mmap, addr, &["##DV"])?);
+                        collected_blocks.push(Section::at(file, addr, &["##DV"])?);
                     }
                     invalidation = match di {
                         Some(di) => Invalidation::Separate(di),
@@ -353,7 +381,7 @@ impl RawDataGroup {
                             continue; // null link
                         }
                         // ##DI blocks belong in ##LD lists only.
-                        collected_blocks.push(Section::at(mmap, fragment_address, &["##DT", "##DV"])?);
+                        collected_blocks.push(Section::at(file, fragment_address, &["##DT", "##DV"])?);
                     }
 
                     // Move to the next DLBLOCK in the chain (0 = end)

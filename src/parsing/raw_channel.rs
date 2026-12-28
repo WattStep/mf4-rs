@@ -46,7 +46,7 @@ impl<'a> RawChannel {
             let record_id_len = data_group.block.record_id_len as usize;
             let cg_data_bytes = channel_group.block.samples_byte_nr;
             let mut records = RecordCursor::new(data_group.record_sections(channel_group, mmap)?);
-            let stream = VlsdStream::new(mmap, self.block.data)?;
+            let stream = VlsdStream::new(data_group.view(mmap), self.block.data)?;
             if !stream.is_uncompressed() {
                 return Err(compressed_error());
             }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::blocks::limits::WalkLimits;
 use crate::blocks::{
     channel_array_block::{self, ChannelArrayBlock},
@@ -6,9 +8,10 @@ use crate::blocks::{
     common::{BlockParse, block_at, bytes_from, read_string_block},
     data_group_block::DataGroupBlock,
     header_block::HeaderBlock,
-    identification_block::IdentificationBlock,
+    identification_block::{IdentificationBlock, UNFINALIZED_ID},
 };
 use crate::error::MdfError;
+use crate::parsing::correction::Correction;
 use crate::parsing::raw_channel::RawChannel;
 use crate::parsing::raw_channel_group::RawChannelGroup;
 use crate::parsing::raw_data_group::RawDataGroup;
@@ -19,6 +22,8 @@ pub struct MdfFile {
     pub header: HeaderBlock,
     pub data_groups: Vec<RawDataGroup>,
     pub(crate) mmap: FileBytes,
+    /// What `mmap` lacks if the file was not finalized.
+    pub(crate) correction: Option<Arc<Correction>>,
 }
 
 /// The bytes of a file: mapped, or given by the caller.
@@ -70,6 +75,44 @@ impl MdfFile {
         Ok(())
     }
 
+    /// [`parse_from_file`](Self::parse_from_file), also for a file that was not
+    /// finalized: what it lacks is completed in memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_file(path: &str) -> Result<Self, MdfError> {
+        let mut file = std::fs::File::open(path).map_err(|e| MdfError::at_path(e, "open", path))?;
+        let mut mark = [0; UNFINALIZED_ID.len()];
+        // A file that is too short has no mark either.
+        let marked = std::io::Read::read_exact(&mut file, &mut mark).is_ok() && mark == *UNFINALIZED_ID.as_bytes();
+        if !marked {
+            return Self::parse_from_file(path);
+        }
+        let mut copy = crate::mapping::map_copy(&file).map_err(|e| MdfError::at_path(e, "open", path))?;
+        let correction = Correction::apply(&mut copy).map_err(|e| e.in_file(path))?;
+        let mmap = copy.make_read_only().map_err(|e| MdfError::at_path(e, "open", path))?;
+        Self::with_correction(FileBytes::Mapped(mmap), correction).map_err(|e| e.in_file(path))
+    }
+
+    /// [`open_file`](Self::open_file) for the bytes of a file.
+    pub(crate) fn open_bytes(mut data: Vec<u8>) -> Result<Self, MdfError> {
+        let correction = match data.starts_with(UNFINALIZED_ID.as_bytes()) {
+            true => Correction::apply(&mut data)?,
+            false => None,
+        };
+        Self::with_correction(FileBytes::Owned(data), correction)
+    }
+
+    fn with_correction(mmap: FileBytes, correction: Option<Correction>) -> Result<Self, MdfError> {
+        let correction = correction.map(Arc::new);
+        let (identification, header, data_groups) = Self::parse_from_slice(&mmap, correction.as_ref())?;
+        Ok(Self {
+            identification,
+            header,
+            data_groups,
+            mmap,
+            correction,
+        })
+    }
+
     /// Parse an MDF file from a given file path.
     ///
     /// The file must not be modified or truncated while it is in use: an outside
@@ -83,28 +126,19 @@ impl MdfFile {
         let mmap = std::fs::File::open(path)
             .and_then(|file| crate::mapping::map(&file))
             .map_err(|e| MdfError::at_path(e, "open", path))?;
-        let parsed = Self::parse_from_slice(&mmap[..]).map_err(|e| e.in_file(path));
-        parsed.map(|(identification, header, data_groups)| Self {
-            identification,
-            header,
-            data_groups,
-            mmap: FileBytes::Mapped(mmap),
-        })
+        Self::with_correction(FileBytes::Mapped(mmap), None).map_err(|e| e.in_file(path))
     }
 
     /// Parse an MDF file from the bytes of the whole file, which are kept.
     pub fn parse_from_bytes(data: Vec<u8>) -> Result<Self, MdfError> {
-        let (identification, header, data_groups) = Self::parse_from_slice(&data)?;
-        Ok(Self {
-            identification,
-            header,
-            data_groups,
-            mmap: FileBytes::Owned(data),
-        })
+        Self::with_correction(FileBytes::Owned(data), None)
     }
 
     /// Core parsing logic that operates on a plain byte slice.
-    fn parse_from_slice(data: &[u8]) -> Result<(IdentificationBlock, HeaderBlock, Vec<RawDataGroup>), MdfError> {
+    fn parse_from_slice(
+        data: &[u8],
+        correction: Option<&Arc<Correction>>,
+    ) -> Result<(IdentificationBlock, HeaderBlock, Vec<RawDataGroup>), MdfError> {
         // The identification block (64 bytes) is immediately followed by the
         // header block (104 bytes); anything shorter cannot be an MDF file.
         if data.len() < 168 {
@@ -154,7 +188,8 @@ impl MdfFile {
                     raw_channels,
                 });
             }
-            data_groups.push(RawDataGroup::new(data_group_block, raw_channel_groups));
+            let group = RawDataGroup::new(data_group_block, raw_channel_groups);
+            data_groups.push(group.corrected(dg_addr, correction));
 
             dg_addr = next_dg_addr;
         }

@@ -69,7 +69,7 @@ pub(crate) fn is_gap<R: ByteRangeReader<Error = MdfError>>(reader: &R, error: &M
 }
 
 /// `length` bytes of `data` at `offset`. A forged range is an error.
-fn slice_range(data: &[u8], offset: u64, length: u64) -> Result<&[u8], MdfError> {
+pub(crate) fn slice_range(data: &[u8], offset: u64, length: u64) -> Result<&[u8], MdfError> {
     offset
         .checked_add(length)
         .and_then(|end| data.get(usize::try_from(offset).ok()?..usize::try_from(end).ok()?))

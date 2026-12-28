@@ -44,6 +44,11 @@ pub struct DataBlockInfo {
     /// group's byte stream. `None` for an uncompressed block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncompressed_size: Option<u64>,
+    /// The file was not finalized, and the header of this block states another
+    /// length, or only the first part of this compressed block is used: the
+    /// sizes here are the right ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) corrected: bool,
 }
 
 /// Most bytes the blocks of one list may claim, so that sums never overflow.
@@ -81,6 +86,7 @@ impl DataBlockInfo {
             size,
             is_compressed: false,
             uncompressed_size: None,
+            corrected: false,
         }
     }
 
@@ -98,6 +104,7 @@ impl DataBlockInfo {
             size: header.block_len,
             is_compressed: true,
             uncompressed_size: Some(info.org_data_length),
+            corrected: false,
         })
     }
 }
@@ -268,7 +275,7 @@ pub struct IndexedChannelGroup {
     pub channels: Vec<IndexedChannel>,
     /// Data block locations for this channel group. Empty for one in an
     /// unsorted data group, whose blocks hold the records of several groups.
-    #[serde(default)]
+    #[serde(default, alias = "corrected_blocks")]
     pub data_blocks: Vec<DataBlockInfo>,
     /// Index (into [`MdfIndex::channel_groups`]) of the group holding this
     /// group's master channel when it is stored *remotely* — the MDF 4.2
@@ -298,9 +305,10 @@ pub struct IndexedChannelGroup {
     pub(crate) unsorted_data: Option<Arc<UnsortedData>>,
 }
 
-/// Leaves `data_blocks` out for a group in an unsorted data group: versions
-/// that cannot read those need the field, so that they refuse the index
-/// instead of finding no records.
+/// Leaves `data_blocks` out for a group in an unsorted data group, and names
+/// it `corrected_blocks` if the block headers are not right: versions that
+/// cannot read those need the field, so that they refuse the index instead of
+/// finding no records.
 impl Serialize for IndexedChannelGroup {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
@@ -316,6 +324,8 @@ impl Serialize for IndexedChannelGroup {
             channels: &'a [IndexedChannel],
             #[serde(skip_serializing_if = "Option::is_none")]
             data_blocks: Option<&'a [DataBlockInfo]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            corrected_blocks: Option<&'a [DataBlockInfo]>,
             #[serde(skip_serializing_if = "Option::is_none")]
             master_group: Option<usize>,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -342,6 +352,9 @@ impl Serialize for IndexedChannelGroup {
             unsorted,
             unsorted_data: _,
         } = self;
+        let texts = channels.iter().flat_map(|c| &c.vlsd_data_blocks);
+        let corrected = data_blocks.iter().chain(texts).any(|b| b.corrected);
+        let blocks = unsorted.is_none().then_some(&data_blocks[..]);
         let saved = Saved {
             name,
             comment,
@@ -351,7 +364,8 @@ impl Serialize for IndexedChannelGroup {
             invalidation_bytes: *invalidation_bytes,
             record_count: *record_count,
             channels,
-            data_blocks: unsorted.is_none().then_some(data_blocks),
+            data_blocks: blocks.filter(|_| !corrected),
+            corrected_blocks: blocks.filter(|_| corrected),
             master_group: *master_group,
             list_data: *list_data,
             invalidation_blocks,
@@ -520,12 +534,19 @@ impl From<String> for Source {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// Complete MDF file index
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct MdfIndex {
     /// File size for validation
     pub file_size: u64,
+    /// Whether the file was finalized (see [`finalized`](Self::finalized)).
+    #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
+    pub(crate) finalized: bool,
     /// Start time of the measurement in nanoseconds since epoch (from MDF header)
     /// None if the start time is not set (0) in the file
     pub start_time_ns: Option<u64>,

@@ -195,7 +195,10 @@ impl<'a> Channel<'a> {
             if let (1, Some(texts)) = (block.channel_type, self.raw_data_group.text_group(block.data)) {
                 Records::Texts(sections, texts)
             } else if block.channel_type == 1 && block.data != 0 {
-                Records::Vlsd(sections, VlsdStream::new(self.mmap, block.data)?)
+                Records::Vlsd(
+                    sections,
+                    VlsdStream::new(self.raw_data_group.view(self.mmap), block.data)?,
+                )
             } else {
                 Records::Fixed(sections)
             }

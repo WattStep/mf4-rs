@@ -46,6 +46,7 @@ mod parallel;
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod parsing {
+    pub(crate) mod correction;
     pub mod decoder;
     pub(crate) mod interleaved;
     pub mod mdf_file;
@@ -57,6 +58,7 @@ pub mod parsing {
     pub(crate) mod record_stream;
     pub mod source_info;
     pub(crate) mod together;
+    pub(crate) mod unfinished;
 }
 
 /// Reading a file that is mapped or in memory.

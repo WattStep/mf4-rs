@@ -382,7 +382,7 @@ impl<'a> Walker<'a> {
 
     fn walk(&mut self) -> Result<(), MdfError> {
         // ##ID (not a standard block header - exactly 64 bytes at offset 0).
-        let id = IdentificationBlock::from_bytes(self.bytes_at(0, 64)?)?;
+        let (id, _) = IdentificationBlock::from_unfinalized_bytes(self.bytes_at(0, 64)?)?;
         self.blocks.push(BlockInfo {
             offset: 0,
             end_offset: 64,

@@ -109,6 +109,13 @@ impl MdfIndex {
         self.start_time_ns
     }
 
+    /// Whether the indexed file was finalized. If not, because the recording
+    /// crashed or was still running, the index reads it like the file that
+    /// [`repair_file`](crate::repair_file) makes of it.
+    pub fn finalized(&self) -> bool {
+        self.finalized
+    }
+
     /// Size in bytes of the indexed MDF file.
     pub fn file_size(&self) -> u64 {
         self.file_size

@@ -696,6 +696,14 @@ impl PyMDF {
         self.mdf.start_time_ns()
     }
 
+    /// Whether the file was finalized. ``False`` for the file of a recording
+    /// that crashed or is still running: it reads like the file that
+    /// :py:func:`repair_file` makes of it.
+    #[getter]
+    fn finalized(&self) -> bool {
+        self.mdf.finalized()
+    }
+
     /// Metadata of the first channel group named ``name``, or ``None``.
     fn group(&self, name: &str) -> PyResult<Option<PyGroupInfo>> {
         Ok(self.mdf.group(name)?.map(Into::into))
@@ -992,6 +1000,14 @@ impl PyMdfIndex {
         self.index.start_time_ns()
     }
 
+    /// Whether the file was finalized. ``False`` for the file of a recording
+    /// that crashed or is still running: it reads like the file that
+    /// :py:func:`repair_file` makes of it.
+    #[getter]
+    fn finalized(&self) -> bool {
+        self.index.finalized()
+    }
+
     /// Size in bytes of the indexed MDF file.
     #[getter]
     fn file_size(&self) -> u64 {
@@ -1241,7 +1257,7 @@ impl PyMdfIndex {
 /// :py:meth:`finish_data_block` → :py:meth:`finalize`.
 ///
 /// The file is marked as unfinalized until :py:meth:`finalize`: ``Mdf`` and
-/// ``MdfIndex`` refuse it, while programs such as asammdf read the records up
+/// ``MdfIndex.from_file`` open it nevertheless, and programs such as asammdf read the records up
 /// to the last :py:meth:`flush` or full block (4 MB of a group's records).
 /// :func:`repair_file` finishes the file of a recording that crashed.
 ///
