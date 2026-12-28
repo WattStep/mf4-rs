@@ -160,7 +160,8 @@ pub(crate) fn groups<'a>(mdf: &'a MdfFile, file: usize, operation: &str) -> Resu
     for data in &mdf.data_groups {
         if data.channel_groups.len() > 1 {
             return Err(MdfError::Unsupported(format!(
-                "{operation}: data groups with multiple channel groups (unsorted files) are not supported"
+                "{operation}: data groups with multiple channel groups (unsorted files) are not supported; `repair_file` \
+                 makes a sorted file of one"
             )));
         }
         for raw in &data.channel_groups {

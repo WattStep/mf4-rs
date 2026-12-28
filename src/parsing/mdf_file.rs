@@ -101,7 +101,7 @@ impl MdfFile {
         Self::with_correction(FileBytes::Owned(data), correction)
     }
 
-    fn with_correction(mmap: FileBytes, correction: Option<Correction>) -> Result<Self, MdfError> {
+    pub(crate) fn with_correction(mmap: FileBytes, correction: Option<Correction>) -> Result<Self, MdfError> {
         let correction = correction.map(Arc::new);
         let (identification, header, data_groups) = Self::parse_from_slice(&mmap, correction.as_ref())?;
         Ok(Self {

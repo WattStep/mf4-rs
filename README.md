@@ -141,7 +141,7 @@ writer.finalize()?;
 
 For bulk data use `write_columns` (one slice per channel). The closure-based building blocks (`add_channel_with`, `add_channel_group_with`, …) remain available when you need full control over the written blocks.
 
-`set_compression(true)` compresses the data while it is written. During a long recording, `flush(false)` or `set_flush_interval(Some(1.0), false)` makes the records so far readable for other programs and safe against a crash; flush soon after the start and regularly from then on. A file is marked as unfinalized until `finalize`. `Mdf` opens it nevertheless (`finalized()` is then `false`), and `repair_file("crashed.mf4", "repaired.mf4")` finishes one that never got there.
+`set_compression(true)` compresses the data while it is written. During a long recording, `flush(false)` or `set_flush_interval(Some(1.0), false)` makes the records so far readable for other programs and safe against a crash; flush soon after the start and regularly from then on. A file is marked as unfinalized until `finalize`. `Mdf` opens it nevertheless (`finalized()` is then `false`), and `repair_file("crashed.mf4", "repaired.mf4")` finishes one that never got there. It also sorts unsorted files, such as those of CAN loggers.
 
 #### Reading a file
 ```rust

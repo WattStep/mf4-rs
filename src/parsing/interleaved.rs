@@ -286,7 +286,7 @@ impl Interleaved {
         Framing::new(self.id_len, self.framed()).map(drop)
     }
 
-    fn framed(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
+    pub(crate) fn framed(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
         self.groups.iter().map(|g| (g.id, g.size, g.text))
     }
 
@@ -435,7 +435,8 @@ impl Interleaved {
 pub(crate) fn not_in_index() -> MdfError {
     MdfError::Unsupported(
         "unsorted data groups (records of several channel groups in the same data blocks) are supported by an \
-         index only when it is built with `from_file` and reads from a local file"
+         index only when it is built with `from_file` and reads from a local file; `repair_file` makes a sorted file, for which this \
+         does not matter"
             .to_string(),
     )
 }

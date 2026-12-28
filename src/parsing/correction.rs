@@ -9,7 +9,7 @@ use crate::blocks::identification_block::FINALIZED_ID;
 use crate::error::MdfError;
 use crate::io::{ByteRangeReader, slice_range};
 use crate::parsing::interleaved::Interleaved;
-use crate::parsing::unfinished::{Outcome, plan};
+use crate::parsing::unfinished::{Changes, plan};
 
 /// The parts that a private copy of the file cannot hold. Links, lengths,
 /// counts and the mark of a finished file are changed in the copy itself.
@@ -34,10 +34,12 @@ impl Correction {
     /// Complete the unfinalized file `data`, a private copy. `None` if there
     /// is nothing to do.
     pub(crate) fn apply(data: &mut [u8]) -> Result<Option<Self>, MdfError> {
-        let Outcome { changes, .. } = plan(data)?;
-        let Some(changes) = changes else {
-            return Ok(None);
-        };
+        let changes = plan(data)?.changes;
+        changes.map(|changes| Self::make(changes, data)).transpose()
+    }
+
+    /// Make the `changes` that were planned for `data` in this copy of it.
+    pub(crate) fn make(changes: Changes, data: &mut [u8]) -> Result<Self, MdfError> {
         let mut replaced = Vec::with_capacity(changes.patches.len());
         // As the repair, the mark that the file is finished comes last.
         let mark = [(60, vec![0; 4]), (0, FINALIZED_ID.into())];
@@ -48,7 +50,7 @@ impl Correction {
             replaced.push((*position, place.to_vec()));
             place.copy_from_slice(bytes);
         }
-        Ok(Some(Correction {
+        Ok(Correction {
             appended: changes.appended,
             kept: changes.kept,
             replaced,
@@ -57,7 +59,7 @@ impl Correction {
             places: (changes.places.into_iter())
                 .map(|(addr, places)| (addr, Arc::new(places)))
                 .collect(),
-        }))
+        })
     }
 
     /// A copy of the bytes of the file as they are.
@@ -107,6 +109,13 @@ impl<'a> FileView<'a> {
             Some(c) if addr >= c.kept && !c.appended.is_empty() => (&c.appended, addr - c.kept),
             _ => (self.data, addr),
         }
+    }
+
+    /// Where the file ends, with what is added.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn end(&self) -> u64 {
+        let end = |c: &Correction| c.kept + c.appended.len() as u64;
+        self.correction.map_or(self.data.len() as u64, end)
     }
 
     /// See [`bytes_from`](crate::blocks::common::bytes_from).

@@ -925,6 +925,17 @@ def same_as_asammdf(path, readers):
     return count
 
 
+def sorted_like(path):
+    """asammdf reads the same from the file that `repair_file` makes."""
+    output = tmp("sorted")
+    try:
+        mf4_rs.repair_file(path, output)
+        count = same_as_asammdf(path, [mf4_rs.Mdf.from_file(output), mf4_rs.MdfIndex.from_file(output)])
+        assert same_as_asammdf(output, [mf4_rs.Mdf.from_file(path)]) == count
+    finally:
+        cleanup(output)
+
+
 def test_unsorted_logger_file():
     """An unsorted file reads as asammdf reads it, finalized or not."""
     path = tmp("logger")
@@ -937,6 +948,7 @@ def test_unsorted_logger_file():
                 assert reader.finalized == finalized
                 data = reader.read("CAN_DataFrame.DataBytes").values
                 assert [len(d) for d in data] == [i % 9 for i in range(FRAMES)]
+            sorted_like(path)
         finally:
             cleanup(path)
 
@@ -947,6 +959,7 @@ def test_real_logger_file():
     if path:
         readers = [mf4_rs.Mdf.from_file(path), mf4_rs.MdfIndex.from_file(path)]
         assert same_as_asammdf(path, readers) > 0
+        sorted_like(path)
 
 
 if __name__ == "__main__":

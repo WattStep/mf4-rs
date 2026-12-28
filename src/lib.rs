@@ -37,6 +37,8 @@ pub(crate) mod output_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod repair;
 pub mod signal;
+#[cfg(not(target_arch = "wasm32"))]
+mod sort;
 pub mod types;
 mod value;
 pub mod writer;

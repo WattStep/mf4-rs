@@ -82,7 +82,7 @@ impl MdfIndex {
         match group.unsorted {
             Some(_) => Err(MdfError::Unsupported(
                 "byte ranges are not available for unsorted data groups (records of several channel groups in the \
-                 same data blocks)"
+                 same data blocks); `repair_file` makes a sorted file"
                     .to_string(),
             )),
             None => Ok(()),

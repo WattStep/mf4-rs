@@ -203,6 +203,10 @@ impl Logger {
                 true => encode(*b"DT", part, None),
                 false => raw_block(b"##DT", &[], part),
             };
+            if self.block > 1000 {
+                // Something else between the blocks, which must stay there.
+                push(&mut f, raw_block(b"##TX", &[], b"between\0"));
+            }
             let at = push(&mut f, block);
             if self.open && !self.compressed && i + 1 == parts.len() {
                 f[at as usize + 8..at as usize + 16].copy_from_slice(&24u64.to_le_bytes());

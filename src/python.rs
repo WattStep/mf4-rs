@@ -2222,15 +2222,19 @@ impl From<crate::types::RepairReport> for PyRepairReport {
 ///
 /// Lists every whole record that is in the file, also those after the last
 /// :py:meth:`MdfWriter.flush`, corrects lengths and record counts, and marks
-/// the file as finished. A finished, intact file is copied unchanged. The
+/// the file as finished. A finished, intact and sorted file is copied unchanged. The
 /// output is forced onto the physical disk before it replaces an existing file.
 ///
 /// With several groups, records after the last flush can be lost, also when
 /// the groups' records differ in size: often nothing tells whose they are.
 ///
 /// Files of other recorders are repaired when only record counts, the length
-/// of the last block or the end of the block list are missing, and refused
-/// otherwise. No program may still be writing to the input. The GIL is
+/// of the last block, the end of the block list or the sizes of variable-length
+/// groups are missing (as in the files of a CANedge logger), and refused
+/// otherwise. An unsorted file, finalized or not, is sorted: every channel
+/// group gets a data group of its own, uncompressed, so that
+/// :py:func:`cut_mdf_by_time`, :py:func:`merge_files` and an index over a URL
+/// can use the output. No program may still be writing to the input. The GIL is
 /// released during the repair.
 ///
 /// Parameters

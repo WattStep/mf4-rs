@@ -301,6 +301,7 @@ takes one pass over all data: `Mdf` makes it on the first read of such data,
 the variable-length values of another group's channel is not listed. An index
 for such a file cannot be built from a URL, a range reader or bytes, cannot read
 from a URL, and has no `byte_ranges`; `Mdf.from_url` and `Mdf.from_bytes` work.
+`repair_file` makes a sorted file, which has none of these limits.
 
 **Structures.** The members of a structure (a channel composed of other
 channels, such as `CAN_DataFrame` in bus logs) are ordinary channels right
@@ -498,7 +499,8 @@ missing, as the output would otherwise hold raw values that look like physical
 ones. (A formula or conversion type that only this library does not know is
 copied, and reading it fails in the output as in the source. Only a merge that
 has to shift times stored that way refuses them.)
-Cut and merge refuse column-oriented files and unsorted ones. Merging a third
+Cut and merge refuse column-oriented files, and unsorted ones, which
+`repair_file` can sort. Merging a third
 file into the result of a merge keeps a group apart when the first merge had to
 store its times differently, or its virtual channels. Where
 a maximum-length channel's valid length is held by another channel, reads
@@ -512,8 +514,8 @@ finished. The report has `records` (in the output), `recovered_records` (of
 these, the ones the input did not list), `dropped_bytes` (data that could not
 be used: an incomplete record or block, zeros at the end, or blocks of which
 the group is not known) and `lost_channels` (names of text or byte channels
-whose values were never written; they read as invalid). A finished, intact file
-is copied unchanged. Blocks written after the last flush do not say which group
+whose values were never written; they read as invalid). A finished, intact and
+sorted file is copied unchanged. Blocks written after the last flush do not say which group
 they belong to. The repair can only tell by their length, which has to be a
 whole number of records of one group alone. So when several groups take turns,
 such blocks are dropped and counted if the records have the same size, **and
@@ -524,8 +526,16 @@ and regularly from then on. Records
 of zeros at the very end count as never written, unless they were flushed.
 Bytes after the last flush that look exactly like a block of the format, right
 where one could start, can be mistaken for it. Files of other recorders are repaired when only record
-counts, the length of the last block or the end of the block list are missing,
-and refused otherwise.
+counts, the length of the last block, the end of the block list or the sizes of
+variable-length groups are missing, and refused otherwise.
+
+**Sorting.** `repair_file` also sorts: the output of an unsorted file, finalized
+or not, has a data group for each channel group, and signal data blocks for the
+values of variable length. The values are the same; cut, merge and URL indexes
+work on the output. The sorted records take the place of the old ones, and all
+other blocks stay where they are. They are written uncompressed, so the output
+can be larger than a compressed input. At most about 64 MB of records are held in
+memory, whatever the size of the file.
 
 The path-based tools write a temporary file next to the output and rename it
 when it is complete (`repair_file` forces it onto the physical disk before

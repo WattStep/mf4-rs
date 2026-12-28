@@ -7,7 +7,8 @@ use common::logger::{CHANNELS, Logger, expected, time};
 use common::{put_u64, tmp};
 use mf4_rs::column::{ColumnOptions, to_column_oriented_bytes};
 use mf4_rs::index::SliceRangeReader;
-use mf4_rs::{DecodedValue, Mdf, MdfError, MdfIndex, ReadOptions, Signal, cut_mdf_by_time, merge_files};
+use mf4_rs::{DecodedValue, FileLayout, Mdf, MdfError, MdfIndex, ReadOptions, RepairReport, Signal};
+use mf4_rs::{cut_mdf_by_time, merge_files, repair_file};
 
 fn variants() -> Vec<Logger> {
     let mut all = Vec::new();
@@ -60,6 +61,7 @@ struct Readers {
     index: MdfIndex,
     loaded: MdfIndex,
     bytes: Vec<u8>,
+    path: String,
 }
 
 impl Readers {
@@ -74,6 +76,7 @@ impl Readers {
             index,
             loaded,
             bytes,
+            path,
         })
     }
 
@@ -106,10 +109,51 @@ impl Readers {
     }
 }
 
+/// Repair the file at `path`. The result is sorted, holds the same, and is
+/// left alone by a second repair.
+fn sorted(path: &str, bytes: &[u8]) -> Result<RepairReport, MdfError> {
+    let output = format!("{path}.sorted");
+    let report = repair_file(path, &output)?;
+    assert!(std::fs::read(path)? == bytes);
+    common::assert_opens_like(path, &output);
+    let sorted = std::fs::read(&output)?;
+    let between = |bytes: &[u8]| -> Vec<usize> {
+        let found = bytes.windows(8).enumerate().filter(|(_, w)| w == b"between\0");
+        found.map(|(at, _)| at).collect()
+    };
+    assert_eq!(between(&sorted), between(bytes));
+    MdfIndex::from_bytes(sorted.clone())?;
+    for block in FileLayout::from_bytes(&sorted)?.blocks {
+        let at = block.offset as usize;
+        match block.block_type.as_str() {
+            "##DG" => assert_eq!(sorted[at + 56], 0),
+            "##CG" => assert_eq!((sorted[at + 24], sorted[at + 88] & 1), (0, 0)),
+            _ => {}
+        }
+    }
+    let again = format!("{path}.again");
+    let second = repair_file(&output, &again)?;
+    assert_eq!((second.records, second.recovered_records), (report.records, 0));
+    assert!(sorted == std::fs::read(&again)?);
+    Ok(report)
+}
+
 #[test]
 fn every_reader_sorts_the_records() -> Result<(), MdfError> {
     for (i, file) in variants().iter().enumerate() {
         let readers = Readers::new(&format!("unsorted_{i}.mf4"), file.build())?;
+        let report = sorted(&readers.path, &readers.bytes)?;
+        let frames = file.frames as u64;
+        assert_eq!(report.records, frames + frames.div_ceil(3));
+        // Not listed are the records in a last block that states no length.
+        match (file.open && !file.compressed, file.block) {
+            (true, 0) => assert_eq!(report.recovered_records, report.records),
+            (true, _) => assert!(report.recovered_records < report.records),
+            _ => assert_eq!(report.recovered_records, 0),
+        }
+        assert!(report.lost_channels.is_empty());
+        // What lies between large blocks belongs to nothing that is known.
+        assert!(report.dropped_bytes == 0 || file.open && file.block > 1000);
         assert_eq!(readers.mdf.finalized(), !file.open);
         assert_eq!(readers.index.finalized(), !file.open);
         assert_eq!(readers.loaded.finalized(), !file.open);
@@ -221,6 +265,7 @@ fn an_unfinished_file_that_ends_anywhere() -> Result<(), MdfError> {
                 assert!(zeros > 0, "{what}");
                 continue;
             };
+            sorted(&readers.path, &readers.bytes)?;
             let [_, frames, datas, lins, notes] = counts;
             // With no text at all, the frames are kept without.
             let whole = if datas == 0 {
@@ -288,14 +333,25 @@ fn damaged_records() -> Result<(), MdfError> {
     let mdf = Mdf::from_bytes(file.build_from(&long))?;
     assert!(mdf.read("ID", None)?.values.is_empty());
     // Changed bytes give an error or other values, but never a panic.
-    let unfinished = Logger {
-        open: true,
+    let [file, unfinished] = [false, true].map(|open| Logger {
+        frames: 10,
+        open,
         ..Default::default()
-    };
+    });
+    let dir = tempfile::tempdir_in("/dev/shm").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let [path, output] = ["in.mf4", "out.mf4"].map(|f| dir.path().join(f).to_str().unwrap().to_owned());
     for bytes in [file.build(), unfinished.build()] {
-        for (at, value) in (168..bytes.len().min(6000)).flat_map(|at| [(at, 0), (at, 0xff)]) {
+        for (at, value) in (168..bytes.len()).flat_map(|at| [(at, 0), (at, 0xff)]) {
             let mut bytes = bytes.clone();
             bytes[at] = value;
+            std::fs::write(&path, &bytes)?;
+            if repair_file(&path, &output).is_ok() {
+                assert!(std::fs::metadata(&output)?.len() < 2 * bytes.len() as u64 + 1000);
+                // Sorting a finished file corrects its counts.
+                if common::is_unfinished(&bytes) {
+                    common::assert_opens_like(&path, &output);
+                }
+            }
             if let Ok(mdf) = Mdf::from_bytes(bytes) {
                 for (group, name) in CHANNELS {
                     let _ = mdf.read(name, &options(group));
@@ -321,6 +377,7 @@ fn what_does_not_read_unsorted_files() -> Result<(), MdfError> {
         index.byte_ranges("ID", None).err(),
     ];
     for error in errors {
+        assert!(error.as_ref().unwrap().to_string().contains("repair_file"), "{error:?}");
         assert!(matches!(error, Some(MdfError::Unsupported(_))), "{error:?}");
     }
     // Older versions need the key that is left out, so they refuse the index.
@@ -355,6 +412,29 @@ fn layout_and_column_converter() -> Result<(), MdfError> {
     let mdf = Mdf::from_bytes(to_column_oriented_bytes(&bytes, &ColumnOptions::default())?.0)?;
     for (group, name) in [("CAN", "ID"), ("CAN", "Checked"), ("LIN", "Value")] {
         assert!(mdf.read(name, &options(group))?.values == expected(group, name, file.frames));
+    }
+    Ok(())
+}
+
+/// A sorted file can be cut and merged, also when it replaced its input.
+#[test]
+fn cut_and_merge_after_sorting() -> Result<(), MdfError> {
+    for open in [false, true] {
+        let file = Logger {
+            open,
+            ..Default::default()
+        };
+        let [path, first, second, merged] = ["in_place", "first", "second", "merged"].map(|n| tmp(&format!("{n}.mf4")));
+        std::fs::write(&path, file.build())?;
+        repair_file(&path, &path)?;
+        cut_mdf_by_time(&path, &first, 0.0, time(49))?;
+        cut_mdf_by_time(&path, &second, time(50), time(99))?;
+        merge_files(&merged, &first, &second)?;
+        let index = MdfIndex::from_file(&merged)?;
+        for (group, name) in CHANNELS {
+            let values = index.read(name, &options(group))?.values;
+            assert!(values == expected(group, name, file.frames), "{group}/{name}");
+        }
     }
     Ok(())
 }

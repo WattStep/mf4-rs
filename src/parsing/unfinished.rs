@@ -53,6 +53,9 @@ const FIRST_BLOCK: u64 = 64;
 pub(crate) struct Outcome {
     pub(crate) report: RepairReport,
     pub(crate) changes: Option<Changes>,
+    /// Whether a data group holds the records of several channel groups.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) unsorted: bool,
 }
 
 #[derive(Default)]
@@ -74,7 +77,7 @@ pub(crate) struct Changes {
 
 impl Changes {
     /// Add `block` at the next multiple of 8 and return its address.
-    fn append(&mut self, block: &[u8]) -> u64 {
+    pub(crate) fn append(&mut self, block: &[u8]) -> u64 {
         let end = self.kept + self.appended.len() as u64;
         let at = end.next_multiple_of(8);
         self.appended.resize((at - self.kept) as usize, 0);
@@ -82,21 +85,34 @@ impl Changes {
         at
     }
 
-    fn patch(&mut self, position: u64, value: u64) {
+    pub(crate) fn patch(&mut self, position: u64, value: u64) {
         self.patches.push((position, value.to_le_bytes().to_vec()));
     }
 }
 
 /// One data block of a [`Stream`].
 #[derive(Clone, Debug, PartialEq)]
-struct Block {
-    addr: u64,
+pub(crate) struct Block {
+    pub(crate) addr: u64,
     /// Bytes of its (uncompressed) data section that are used.
-    len: u64,
+    pub(crate) len: u64,
     /// `dz_zip_type` of a `##DZ` block.
     zip: Option<u8>,
     /// The file ends before the block does.
     cut: bool,
+}
+
+impl Block {
+    /// A whole, uncompressed block.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn new(addr: u64, len: u64) -> Self {
+        Block {
+            addr,
+            len,
+            zip: None,
+            cut: false,
+        }
+    }
 }
 
 /// The data blocks of a channel group or a text channel, in order.
@@ -860,7 +876,11 @@ impl<'a> Repair<'a> {
             records: (self.groups.iter()).fold(self.other_records, |n, g| n.saturating_add(records(g))),
             ..Default::default()
         };
-        Outcome { report, changes: None }
+        Outcome {
+            report,
+            changes: None,
+            unsorted: !self.mixed.is_empty(),
+        }
     }
 
     fn run(mut self) -> Result<Outcome, MdfError> {
@@ -943,7 +963,11 @@ impl<'a> Repair<'a> {
         if self.policy.finished && changes.patches.is_empty() && changes.appended.is_empty() {
             // E.g. a finished file with an empty group.
             report.dropped_bytes = 0;
-            return Ok(Outcome { report, changes: None });
+            return Ok(Outcome {
+                report,
+                changes: None,
+                unsorted: !self.mixed.is_empty(),
+            });
         }
         // A group without records looks like one of a crashed file. In the
         // finished one it must not, or a second repair would give it the blocks
@@ -956,6 +980,7 @@ impl<'a> Repair<'a> {
         Ok(Outcome {
             report,
             changes: Some(changes),
+            unsorted: !self.mixed.is_empty(),
         })
     }
 
@@ -1864,7 +1889,7 @@ impl<'a> Repair<'a> {
 
 /// Append one list of all `blocks`, as the writer does for a finished group,
 /// and return its address.
-fn append_list(blocks: &[Block], signal: bool, changes: &mut Changes) -> Result<u64, MdfError> {
+pub(crate) fn append_list(blocks: &[Block], signal: bool, changes: &mut Changes) -> Result<u64, MdfError> {
     let addrs = blocks.iter().map(|b| b.addr).collect();
     let (last, others) = blocks.split_last().expect("several blocks");
     // Only the last block of an equal-length list may differ.

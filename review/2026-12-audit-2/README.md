@@ -51,7 +51,7 @@ Where practical, a fix came with a test that was run against the old code and fa
 
 **Decided and done on 2026-12-27:**
 
-- FLOW-4: a file is marked as unfinalized until `finalize`. The readers refuse it, so its first 4 MB can no longer be read as before; `repair_file` recovers the records that reached the file instead.
+- FLOW-4: a file is marked as unfinalized until `finalize`. `Mdf` and `MdfIndex.from_file` complete it in memory and open it, `repair_file` writes a finished file; the other tools refuse it.
 
 These change results on purpose. Three new reviewers checked them and the whole branch, and what they found was fixed. The comparison above was then repeated: 26 files differ, the 20 in the table and six whose channels now show the unit of their conversion. (It merges each file with itself, so it says nothing about shifted times. Those rest on `tests/merge_times.rs`, a comparison with asammdf, and about 24,000 random merges by a reviewer.)
 
