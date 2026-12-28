@@ -403,7 +403,16 @@ such a file; `repair_file` turns the file of a crashed recording into a
 finished one.
 
 - `flush()` protects against a crash of the program, `flush(sync)` also
-  against a power cut. The second is much slower.
+  against a power cut. The second is much slower. Once `sync` was used, by a
+  flush or an interval, the writer also forces the data onto the disk at every
+  full block, in `finish_data_block`, and in `finalize()` before it marks the
+  file as finished, so that a later power cut cannot cost the records that were
+  safe. Without `sync`, `finalize()` leaves this to the operating system.
+- Flush soon after the start, and regularly after that, best with
+  `set_flush_interval`. The start of the file stays in memory at first: after a
+  crash then, there may be nothing to repair. And with several groups,
+  `repair_file` can only rely on finding what was written before the last
+  flush or full block (see [File tools](#file-tools)).
 - `set_flush_interval` looks at the clock when something is written; there is
   no timer. The last records before a pause wait for the next write or `flush()`.
 - With text channels or compression, each flush starts new blocks in the file.
@@ -468,8 +477,13 @@ be used: an incomplete record or block, zeros at the end, or blocks of which
 the group is not known) and `lost_channels` (names of text or byte channels
 whose values were never written; they read as invalid). A finished, intact file
 is copied unchanged. Blocks written after the last flush do not say which group
-they belong to: when several groups with records of the same size take turns,
-they are dropped and counted, so flush regularly in such a recording. Records
+they belong to. The repair can only tell by their length, which has to be a
+whole number of records of one group alone. So when several groups take turns,
+such blocks are dropped and counted if the records have the same size, **and
+often also if the sizes differ**: 48 bytes are three records of 16 bytes or two
+of 24. Once a group has lost a block, its later ones are dropped, too. A flush
+saves the records before it, not those after it, so flush soon after the start
+and regularly from then on. Records
 of zeros at the very end count as never written, unless they were flushed.
 Bytes after the last flush that look exactly like a block of the format, right
 where one could start, can be mistaken for it. Files of other recorders are repaired when only record
@@ -477,7 +491,8 @@ counts, the length of the last block or the end of the block list are missing,
 and refused otherwise.
 
 The path-based tools write a temporary file next to the output and rename it
-when it is complete, so the output may be one of the inputs, and a failed call
+when it is complete (`repair_file` forces it onto the physical disk before
+that), so the output may be one of the inputs, and a failed call
 leaves an existing output file as it was. Windows does not replace a file that
 is mapped into memory: there, close every `Mdf` of the output first.
 

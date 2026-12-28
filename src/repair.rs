@@ -68,14 +68,17 @@ const FIRST_BLOCK: u64 = 64;
 /// * the last records of a group when the text they refer to is not in the file.
 ///   When none of a channel's text is, the channel is marked as invalid
 ///   instead, and the other channels keep all records;
-/// * data blocks that no list names, when several groups could own them.
+/// * data blocks that no list names, when several groups could own them. Only
+///   their length tells: groups with records of different sizes can lose blocks
+///   as well, as 48 bytes are three records of 16 bytes or two of 24. Flush soon
+///   after the start of a recording and regularly from then on.
 ///
 /// Files of other programs are repaired if they are sorted and only their
 /// record counts, the length of the last data block or the end of the block
 /// list are missing.
 ///
-/// The output is written to a temporary file in its directory and renamed when
-/// it is complete, so `output_path` may be the input itself, and a failed
+/// The output is written to a temporary file in its directory, forced onto the
+/// physical disk, and renamed when it is complete, so `output_path` may be the input itself, and a failed
 /// repair leaves an existing output file as it was. No program may still be
 /// writing to the input.
 ///
@@ -121,6 +124,11 @@ fn repair_to_file(input_path: &str, mut output: File) -> Result<RepairReport, Md
         output.write_all(b"MDF     ")?;
     }
     output.flush()?;
+    // The output may replace the only copy of the recording. A device cannot
+    // always be synced.
+    if output.metadata()?.is_file() {
+        output.sync_all()?;
+    }
     Ok(report)
 }
 

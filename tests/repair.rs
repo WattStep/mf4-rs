@@ -13,6 +13,12 @@ fn tmp(name: &str) -> String {
     common::tmp(&format!("{}_{name}", std::thread::current().name().unwrap()))
 }
 
+/// A directory for thousands of repairs, in memory where possible: every one
+/// forces its output onto the disk.
+fn fast_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm").unwrap_or_else(|_| tempfile::tempdir().unwrap())
+}
+
 /// Bytes of a record without and with a text channel.
 const PLAIN: usize = 16;
 const TEXT: usize = 24;
@@ -993,7 +999,8 @@ fn what_is_no_repairable_file_is_refused() {
 /// Repair the first `length` bytes for every one of `lengths`: an error, or a
 /// file with the first records that were written.
 fn check_cut(bytes: &[u8], groups: usize, with_text: bool, lengths: impl Iterator<Item = usize>) {
-    let (path, output) = (tmp("cut_off.mf4"), tmp("cut_off_repaired.mf4"));
+    let dir = fast_dir();
+    let [path, output] = ["cut.mf4", "repaired.mf4"].map(|f| dir.path().join(f).to_str().unwrap().to_owned());
     let metadata = [b"##SD", b"##DT", b"##DZ"]
         .iter()
         .filter_map(|id| find(bytes, id))
@@ -1059,7 +1066,8 @@ fn a_large_file_cut_off() {
 
 #[test]
 fn damaged_bytes_never_panic() {
-    let (path, output) = (tmp("flipped.mf4"), tmp("flipped_repaired.mf4"));
+    let dir = fast_dir();
+    let [path, output] = ["flipped.mf4", "repaired.mf4"].map(|f| dir.path().join(f).to_str().unwrap().to_owned());
     let mut seed = 7u64;
     let mut random = move |below: usize| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

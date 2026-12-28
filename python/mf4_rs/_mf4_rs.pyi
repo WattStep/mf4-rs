@@ -938,7 +938,9 @@ class MdfWriter:
         r"""
         Write out everything and make every record so far readable for programs
         that open unfinalized files, such as asammdf. After a crash,
-        :func:`repair_file` recovers at least these records.
+        :func:`repair_file` recovers at least these records. Flush soon after
+        the start and regularly from then on: with several groups, it often
+        cannot tell whose the later records are.
         
         With text channels or compression each flush starts new blocks, so
         flushing often makes the file larger.
@@ -947,7 +949,8 @@ class MdfWriter:
         ----------
         sync : bool
             Also force the data onto the physical disk, against a power cut.
-            Much slower.
+            Much slower. From then on, every full block and
+            :py:meth:`finalize` do so, too.
         """
     def finish_data_block(self, group_id: builtins.str) -> None:
         r"""
@@ -1158,7 +1161,11 @@ def repair_file(input: builtins.str, output: builtins.str) -> RepairReport:
     
     Lists every whole record that is in the file, also those after the last
     :py:meth:`MdfWriter.flush`, corrects lengths and record counts, and marks
-    the file as finished. A finished, intact file is copied unchanged.
+    the file as finished. A finished, intact file is copied unchanged. The
+    output is forced onto the physical disk before it replaces an existing file.
+    
+    With several groups, records after the last flush can be lost, also when
+    the groups' records differ in size: often nothing tells whose they are.
     
     Files of other recorders are repaired when only record counts, the length
     of the last block or the end of the block list are missing, and refused
