@@ -1414,12 +1414,14 @@ impl PyMdfWriter {
     }
 
     /// Attach a linear conversion (``physical = offset + factor * raw``) to a
-    /// channel. Call before :py:meth:`start_data_block`.
+    /// channel. It applies to all of the channel's records, also to those
+    /// written before.
     fn add_linear_conversion(&mut self, channel_id: &str, offset: f64, factor: f64) -> PyResult<()> {
         Ok(self.writer()?.add_linear_conversion(channel_id, offset, factor)?)
     }
 
-    /// Attach a value-to-text conversion to a channel.
+    /// Attach a value-to-text conversion to a channel. It applies to all of the
+    /// channel's records, also to those written before.
     ///
     /// Parameters
     /// ----------
@@ -1443,7 +1445,8 @@ impl PyMdfWriter {
     /// Embed a file as an attachment and return its index in the reader's
     /// ``attachments`` list.
     ///
-    /// Call after :py:meth:`init_mdf_file`, while no data block is open.
+    /// Call any time after :py:meth:`init_mdf_file`, also while records are
+    /// being written.
     ///
     /// Parameters
     /// ----------
@@ -1499,7 +1502,7 @@ impl PyMdfWriter {
     }
 
     /// Open the data block of a channel group. Call after all of the group's
-    /// channels and conversions are added.
+    /// channels are added.
     ///
     /// Several groups may be open and written in turn; write batches then,
     /// because each switch starts a new block in the file. A group that already

@@ -1282,8 +1282,7 @@ fn copy_file_history_to_writer(
 /// at most once — merging two files cut from one recording keeps one copy of
 /// each attachment, while a file's own duplicates are all kept. A broken
 /// block ends the chain (what was read before it is copied), so a corrupt
-/// attachment never stops the signals from being copied. Call while no data
-/// block is open.
+/// attachment never stops the signals from being copied.
 fn copy_attachments_to_writer(
     writer: &mut MdfWriter,
     mmap: &[u8],

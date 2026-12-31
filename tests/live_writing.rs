@@ -673,6 +673,7 @@ fn text_before_an_error_stays_readable() {
 /// A group of the random recording and what was written to it.
 struct Recorded {
     id: String,
+    v: String,
     kind: usize,
     signal: Option<String>,
     offset: u64,
@@ -709,6 +710,7 @@ fn add_recorded(w: &mut MdfWriter, kind: usize) -> Recorded {
     }
     Recorded {
         id,
+        v,
         kind,
         signal,
         offset: 0,
@@ -803,13 +805,18 @@ fn blocks_can_be_followed_at_any_time() {
                 let Some(&g) = open.get(random(open.len().max(1))) else {
                     continue;
                 };
-                match random(20) {
+                match random(22) {
                     0..=12 => record_rows(&mut w, &mut groups[g], 1 + random(6)),
                     13..=16 => {
-                        w.flush(false).unwrap();
+                        w.flush(random(4) == 0).unwrap();
                         check_recorded(as_finished(shared.bytes()), &groups);
                     }
                     17 => w.set_channel_group_comment(&groups[g].id, "in the middle").unwrap(),
+                    20 => w.add_linear_conversion(&groups[g].v, 0.0, 1.0).unwrap(),
+                    21 => drop(
+                        w.add_attachment("b.txt", &vec![b'#'; random(90)], None, None, false)
+                            .unwrap(),
+                    ),
                     18 => w.set_flush_interval((random(3) == 0).then_some(0.0), false).unwrap(),
                     _ => {
                         let group = &mut groups[g];

@@ -102,7 +102,7 @@ export class MdfWriter {
 
   /**
    * Attach a linear conversion to a channel: readers return
-   * `offset + factor * raw`. Call before `startDataBlock`.
+   * `offset + factor * raw`. It applies to all of the channel's records.
    */
   addLinearConversion(channelId: string, offset: number, factor: number): void {
     this.#wasm.addLinearConversion(channelId, offset, factor);
@@ -111,7 +111,7 @@ export class MdfWriter {
   /**
    * Attach a value-to-text conversion to an integer channel: readers return
    * the text mapped to each raw value, or `defaultText` for unmapped values.
-   * Call before `startDataBlock`.
+   * It applies to all of the channel's records.
    */
   addValueToTextConversion(
     channelId: string,
@@ -124,7 +124,7 @@ export class MdfWriter {
   /**
    * Embed a file as an attachment (with its MD5 checksum; zlib-compressed
    * when `options.compress`) and return its index in the reader's
-   * `attachments()`. Call after `initMdfFile`, while no data block is open.
+   * `attachments()`. Call any time after `initMdfFile`.
    */
   addAttachment(fileName: string, data: Uint8Array, options: AttachmentOptions = {}): number {
     return this.#wasm.addAttachment(fileName, asBytes(data), options.mimeType, options.comment, options.compress ?? false);

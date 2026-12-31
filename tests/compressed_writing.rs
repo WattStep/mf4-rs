@@ -418,11 +418,11 @@ fn every_record_is_readable_after_a_flush() {
         w.flush(false).unwrap();
         let counts = [counts[0], counts[1], 0, 1];
         check_text_records(live_file(&path), &counts);
-        w.add_attachment("a.txt", b"a", None, None, false).unwrap_err();
+        w.add_attachment("a.txt", b"attached", None, None, false).unwrap();
+        check_text_records(live_file(&path), &counts);
         for g in [&ids[1], &ids[2], &late] {
             w.finish_data_block(g).unwrap();
         }
-        w.add_attachment("a.txt", b"attached", None, None, false).unwrap();
         check_text_records(live_file(&path), &counts);
         w.finalize().unwrap();
         check_text_records(std::fs::read(&path).unwrap(), &counts);

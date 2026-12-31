@@ -871,11 +871,13 @@ class MdfWriter:
     def add_linear_conversion(self, channel_id: builtins.str, offset: builtins.float, factor: builtins.float) -> None:
         r"""
         Attach a linear conversion (``physical = offset + factor * raw``) to a
-        channel. Call before :py:meth:`start_data_block`.
+        channel. It applies to all of the channel's records, also to those
+        written before.
         """
     def add_value_to_text_conversion(self, channel_id: builtins.str, mapping: typing.Sequence[tuple[builtins.int, builtins.str]], default_text: builtins.str) -> None:
         r"""
-        Attach a value-to-text conversion to a channel.
+        Attach a value-to-text conversion to a channel. It applies to all of the
+        channel's records, also to those written before.
         
         Parameters
         ----------
@@ -890,7 +892,8 @@ class MdfWriter:
         Embed a file as an attachment and return its index in the reader's
         ``attachments`` list.
         
-        Call after :py:meth:`init_mdf_file`, while no data block is open.
+        Call any time after :py:meth:`init_mdf_file`, also while records are
+        being written.
         
         Parameters
         ----------
@@ -931,7 +934,7 @@ class MdfWriter:
     def start_data_block(self, group_id: builtins.str) -> None:
         r"""
         Open the data block of a channel group. Call after all of the group's
-        channels and conversions are added.
+        channels are added.
         
         Several groups may be open and written in turn; write batches then,
         because each switch starts a new block in the file. A group that already

@@ -339,24 +339,6 @@ fn virtual_read_is_bounded_by_the_data() {
 }
 
 #[test]
-fn writer_conversion_after_start_data_block_is_refused() {
-    let path = std::env::temp_dir().join("index_window_late_conv.mf4");
-    let mut w = MdfWriter::new(path.to_str().unwrap()).unwrap();
-    w.init_mdf_file().unwrap();
-    let cg = w.add_channel_group_with(None, |_| {}).unwrap();
-    let v = w
-        .add_channel_with(&cg, None, |ch| {
-            ch.data_type = DataType::UnsignedIntegerLE;
-            ch.name = Some("V".into());
-            ch.bit_count = 8;
-        })
-        .unwrap();
-    w.start_data_block_for_cg(&cg, 0).unwrap();
-    assert!(w.write_linear_conversion(0.0, 1.0, Some(&v)).is_err());
-    assert!(w.write_value_to_text_conversion(&[(1, "one")], "x", Some(&v)).is_err());
-}
-
-#[test]
 fn column_virtual_master_is_bounded_by_its_signal_groups() {
     // Source with a virtual master; the column-oriented output keeps it as a
     // byte-less time group referenced by the signal group.

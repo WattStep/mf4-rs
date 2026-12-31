@@ -131,11 +131,12 @@ impl MdfWriter {
             let values_missing = streams.iter().any(|stream| stream.is_pending());
             writer.write_out()?;
             writer.published_at = writer.offset;
+            let mut changed = writer.set_held_links()?;
             if values_missing {
                 // Any raw record may refer to them.
                 return result;
             }
-            let mut changed = writer.link_streams(streams)?;
+            changed |= writer.link_streams(streams)?;
             for dt in blocks {
                 match writer.publish_block(dt) {
                     Ok(published) => changed |= published,
@@ -177,11 +178,27 @@ impl MdfWriter {
     /// Before links change, and after the last change: write out everything,
     /// and force it onto the physical disk if `sync` was ever asked for.
     pub(super) fn write_out(&mut self) -> Result<(), MdfError> {
-        Ok(if self.sync_used {
-            self.file.sync()
-        } else {
-            self.file.flush()
-        }?)
+        if !self.sync_used {
+            return Ok(self.file.flush()?);
+        }
+        self.file.sync()?;
+        if self.live {
+            self.synced_to = self.offset;
+        }
+        Ok(())
+    }
+
+    /// Set the links that waited for a [`write_out`](Self::write_out), which
+    /// must come right before. Returns whether there were any.
+    pub(super) fn set_held_links(&mut self) -> Result<bool, MdfError> {
+        let links = std::mem::take(&mut self.held_links);
+        for (i, &(position, address)) in links.iter().enumerate() {
+            if let Err(e) = self.update_link(position, address) {
+                self.held_links = links[i..].to_vec();
+                return Err(e);
+            }
+        }
+        Ok(!links.is_empty())
     }
 
     /// Run `work` on the streams and groups with something to publish, in the
@@ -551,6 +568,90 @@ mod tests {
                     } else {
                         repair_file(&cut, &repaired).unwrap_or_else(|e| panic!("operation {end}: {e}"));
                         check(&repaired, SYNCED);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What is added to a synced recording may get lost in a power cut, but nothing else with it:
+    /// no link that reached the disk leads to a block that did not.
+    #[test]
+    fn a_power_cut_while_metadata_is_added_takes_no_synced_records() {
+        const SYNCED: usize = 6;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let (cut, repaired) = (path("cut.mf4"), path("repaired.mf4"));
+        let mut seed = 1u64;
+        for compressed in [false, true] {
+            let disk = Disk::default();
+            let mut writer = MdfWriter::with_backend(disk.clone());
+            writer.init_mdf_file().unwrap();
+            writer.set_compression(compressed).unwrap();
+            let ids: Vec<String> = (0..3)
+                .map(|group| {
+                    let id = writer.add_channel_group(None).unwrap();
+                    writer.add_time_channel(&id, "t").unwrap();
+                    if group == 1 {
+                        writer.add_string_channel(&id, "text").unwrap();
+                    }
+                    id
+                })
+                .collect();
+            for id in &ids {
+                writer.start_data_block(id).unwrap();
+            }
+            write(&mut writer, &ids, 0..SYNCED);
+            let idle = writer.add_channel_group(Some("idle")).unwrap();
+            let channel = writer.add_time_channel(&idle, "t").unwrap();
+            writer.start_data_block(&idle).unwrap();
+            writer.flush(true).unwrap();
+            let synced = disk.0.borrow().len();
+
+            // A group that is synced before it is started, and one that is not.
+            let early = writer.add_channel_group(Some("early")).unwrap();
+            writer.add_time_channel(&early, "t").unwrap();
+            writer.set_channel_group_comment(&ids[0], "a comment").unwrap();
+            writer.add_linear_conversion(&channel, 1.0, 2.0).unwrap();
+            for name in ["a.dbc", "b.dbc"] {
+                writer.add_attachment(name, b"data", None, None, false).unwrap();
+            }
+            write(&mut writer, &ids, SYNCED..SYNCED + 2);
+            writer.flush(true).unwrap();
+            writer.start_data_block(&early).unwrap();
+            let late = writer.add_channel_group(Some("late")).unwrap();
+            writer.add_time_channel(&late, "t").unwrap();
+            writer.start_data_block(&late).unwrap();
+            for id in [&early, &late, &idle] {
+                writer.write_record(id, &[DecodedValue::Float(1.0)]).unwrap();
+            }
+            write(&mut writer, &ids, SYNCED + 2..SYNCED + 4);
+            writer.flush(false).unwrap();
+            writer.finalize().unwrap();
+
+            let operations = disk.0.borrow();
+            for end in synced..=operations.len() {
+                for round in [0, 2, 4, 7] {
+                    let file = after_power_cut(&operations[..end], || {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 33) % 8 >= round
+                    });
+                    std::fs::write(&cut, &file).unwrap();
+                    if file.starts_with(b"MDF     ") {
+                        assert_eq!(check(&cut, SYNCED + 4), [SYNCED + 4; 3]);
+                        let mdf = Mdf::from_file(&cut).unwrap();
+                        assert_eq!(mdf.groups().unwrap().len(), 6);
+                        assert_eq!(mdf.attachments().unwrap().len(), 2);
+                        assert_eq!(mdf.values("t", &ReadOptions::new().group("idle")).unwrap(), [3.0]);
+                    } else {
+                        repair_file(&cut, &repaired).unwrap_or_else(|e| panic!("operation {end}: {e}"));
+                        check(&repaired, SYNCED);
+                        let groups = Mdf::from_file(&repaired).unwrap().groups().unwrap();
+                        assert!(
+                            (groups.iter())
+                                .all(|group| group.channel_names.iter().all(|name| name == "t" || name == "text")),
+                            "operation {end}: {groups:?}"
+                        );
                     }
                 }
             }

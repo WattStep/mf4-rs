@@ -278,7 +278,6 @@ impl MdfWriter {
         default_text: &str,
         channel_id: Option<&str>,
     ) -> Result<(String, u64), MdfError> {
-        self.ensure_no_open_data_block("write_value_to_text_conversion")?;
         channel_id.map_or(Ok(()), |id| self.check_channel_id(id))?;
         check_text_keys(mapping)?;
         let cc_id = self.next_id("cc");
@@ -344,7 +343,6 @@ impl MdfWriter {
         factor: f64,
         channel_id: Option<&str>,
     ) -> Result<(String, u64), MdfError> {
-        self.ensure_no_open_data_block("write_linear_conversion")?;
         channel_id.map_or(Ok(()), |id| self.check_channel_id(id))?;
         let cc_id = self.next_id("cc");
         let block = ConversionBlock {
@@ -380,18 +378,6 @@ impl MdfWriter {
             self.update_block_link(cn, 56, &cc_id)?;
         }
         Ok((cc_id, pos))
-    }
-
-    /// Metadata blocks are written at the current file position, which lies
-    /// inside an open `##DT` block while records are being written; refuse
-    /// instead of corrupting the data.
-    fn ensure_no_open_data_block(&self, what: &str) -> Result<(), MdfError> {
-        if self.open_dts.is_empty() {
-            return Ok(());
-        }
-        Err(MdfError::InvalidArgument(format!(
-            "{what} must be called before start_data_block (a data block is open)"
-        )))
     }
 
     /// Write a `##TX` block holding `name` and link it as the channel group's

@@ -178,7 +178,8 @@ impl MdfWriter {
     }
 
     /// Attach a linear conversion (`physical = offset + factor * raw`) to a
-    /// channel. Call before `start_data_block`.
+    /// channel. It applies to all of the channel's records, also to those
+    /// written before.
     pub fn add_linear_conversion(&mut self, channel_id: &str, offset: f64, factor: f64) -> Result<(), MdfError> {
         self.write_linear_conversion(offset, factor, Some(channel_id))?;
         Ok(())
@@ -186,7 +187,7 @@ impl MdfWriter {
 
     /// Attach a value-to-text conversion to a channel: each `(value, text)`
     /// pair maps a raw integer to a label, anything else to `default_text`.
-    /// Call before `start_data_block`.
+    /// It applies to all of the channel's records, also to those written before.
     pub fn add_value_to_text_conversion(
         &mut self,
         channel_id: &str,
@@ -198,7 +199,7 @@ impl MdfWriter {
     }
 
     /// Open the data block of a channel group. Call after all of the group's
-    /// channels (and conversions) are added, before writing records.
+    /// channels are added, before writing records.
     pub fn start_data_block(&mut self, group_id: &str) -> Result<(), MdfError> {
         self.start_data_block_for_cg(group_id, 0)
     }
@@ -208,8 +209,8 @@ impl MdfWriter {
     ///
     /// `data` is stored inside the MDF file — zlib-compressed when `compress`
     /// — with its MD5 checksum; `mime_type` (e.g. `"text/plain"`) and
-    /// `comment` are optional. Call after `init_mdf_file` and while no data
-    /// block is open.
+    /// `comment` are optional. Call any time after `init_mdf_file`, also while
+    /// records are being written.
     pub fn add_attachment(
         &mut self,
         file_name: &str,
@@ -218,7 +219,7 @@ impl MdfWriter {
         comment: Option<&str>,
         compress: bool,
     ) -> Result<usize, MdfError> {
-        self.check_attachment_allowed()?;
+        self.check_initialized("add_attachment")?;
         let (mut block, payload) = crate::attachment::encode(data, compress);
         block.file_name_addr = self.write_block(&TextBlock::new(file_name).to_bytes()?)?;
         if let Some(mime_type) = mime_type {
@@ -230,19 +231,6 @@ impl MdfWriter {
         Ok(self.write_attachment_block(&block, &payload)?.0)
     }
 
-    /// Refuse attachments before `init_mdf_file` or while a data block is
-    /// open (its records are streamed to the file, so no other block may be
-    /// written in between).
-    pub(crate) fn check_attachment_allowed(&self) -> Result<(), MdfError> {
-        self.check_initialized("add_attachment")?;
-        if !self.open_dts.is_empty() {
-            return Err(MdfError::InvalidArgument(
-                "add_attachment: a data block is open; call finish_data_block first".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Write an `##AT` block (its `next` link is ignored) with `payload` and
     /// append it to the file's attachment chain. Returns its index and file
     /// offset.
@@ -251,7 +239,7 @@ impl MdfWriter {
         block: &AttachmentBlock,
         payload: &[u8],
     ) -> Result<(usize, u64), MdfError> {
-        self.check_attachment_allowed()?;
+        self.check_initialized("add_attachment")?;
         let index = self.attachment_count;
         let at_id = format!("{ATTACHMENT_ID_PREFIX}{index}");
         let block = AttachmentBlock {

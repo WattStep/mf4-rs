@@ -277,6 +277,8 @@ impl MdfWriter {
             tail: None,
             live: true,
             sync_used: false,
+            synced_to: 0,
+            held_links: Vec::new(),
             published_at: 0,
             appended: 0..0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -446,6 +448,10 @@ impl MdfWriter {
     }
 
     /// Updates a link using block IDs instead of raw offsets.
+    ///
+    /// Once `sync` was used in [`flush`](Self::flush), a link from a block that
+    /// was in the file then is only set by the next flush, after the block it
+    /// leads to is on the physical disk.
     pub fn update_block_link(&mut self, source_id: &str, link_offset: u64, target_id: &str) -> Result<(), MdfError> {
         let source_pos = self
             .get_block_position(source_id)
@@ -454,6 +460,10 @@ impl MdfWriter {
             .get_block_position(target_id)
             .ok_or_else(|| MdfError::InvalidArgument(format!("Target block '{}' not found", target_id)))?;
         let link_pos = source_pos + link_offset;
+        if source_pos < self.synced_to {
+            self.held_links.push((link_pos, target_pos));
+            return Ok(());
+        }
         self.update_link(link_pos, target_pos)
     }
 
@@ -487,6 +497,9 @@ impl MdfWriter {
         let finished = self.finish_open_blocks();
         self.write_out()?;
         finished?;
+        if self.set_held_links()? {
+            self.write_out()?;
+        }
         if let Some(position) = self.get_block_position("id_block") {
             // All at once, and the last bytes of the file to change.
             self.patch(position, &IdentificationBlock::default().to_bytes()?)?;
