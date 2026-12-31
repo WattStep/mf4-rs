@@ -529,6 +529,36 @@ def test_units_and_comments_readable():
         cleanup(path)
 
 
+def test_asammdf_reads_units_comments_and_sources():
+    """asammdf reads what MdfWriter sets before and while recording."""
+    path = tmp("sources")
+    try:
+        w = mf4_rs.MdfWriter(path)
+        w.init_mdf_file()
+        g = w.add_channel_group("Bus")
+        w.add_time_channel(g, "Time")
+        speed = w.add_float_channel(g, "Speed")
+        w.set_channel_unit(speed, "km/h")
+        w.start_data_block(g)
+        w.write_record(g, [0.0, 1.0])
+        w.flush(True)
+        w.set_file_comment("a recording")
+        w.set_channel_comment(speed, "of the vehicle")
+        w.set_channel_group_source(g, "BUS", "CAN", "CAN1", "logger.CAN1")
+        w.write_record(g, [1.0, 2.0])
+        w.finalize()
+        with contextlib.closing(AsamMDF(path)) as mdf:
+            assert mdf.header.description == "a recording"
+            signal = mdf.get("Speed")
+            assert (signal.unit, signal.comment) == ("km/h", "of the vehicle")
+            assert list(signal.samples) == [1.0, 2.0]
+            source = mdf.groups[0].channel_group.acq_source
+            assert (source.name, source.path) == ("CAN1", "logger.CAN1")
+            assert (source.source_type, source.bus_type) == (2, 2)
+    finally:
+        cleanup(path)
+
+
 def test_performance_write():
     """Performance sanity check for mf4-rs Python write (should complete in < 30s)."""
     import time
@@ -983,6 +1013,7 @@ if __name__ == "__main__":
         ("value-to-text conversion cross-read", test_value_to_text_conversion_cross_read),
         ("linear conversion cross-read", test_linear_conversion_cross_read),
         ("units and comments readable", test_units_and_comments_readable),
+        ("units, comments and sources read by asammdf", test_asammdf_reads_units_comments_and_sources),
         ("cut preserves asammdf VLSD strings", test_cut_asammdf_vlsd_string),
         ("file being written read by asammdf", test_asammdf_reads_file_being_written),
         ("file of a killed process", test_file_of_killed_process),

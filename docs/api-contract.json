@@ -49,9 +49,11 @@
       "accessors": [],
       "methods": [
         "init_mdf_file", "set_start_time",
-        "add_channel_group", "set_channel_group_comment",
+        "set_file_comment",
+        "add_channel_group", "set_channel_group_comment", "set_channel_group_source",
         "add_channel", "add_time_channel", "add_float_channel", "add_float32_channel",
         "add_int_channel", "add_sint_channel", "add_string_channel", "set_time_channel",
+        "set_channel_unit", "set_channel_comment",
         "add_linear_conversion", "add_value_to_text_conversion",
         "add_attachment", "set_compression", "set_flush_interval",
         "start_data_block", "write_record", "write_columns", "flush", "finish_data_block",

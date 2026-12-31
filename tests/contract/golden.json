@@ -126,11 +126,13 @@
     "Speed": {
       "channel": {
         "bit_count": 64.0,
+        "comment": "vehicle speed",
         "data_type": "FloatLE",
         "has_conversion": true,
         "is_master": false,
         "is_vlsd": false,
-        "name": "Speed"
+        "name": "Speed",
+        "unit": "km/h"
       },
       "conversion": {
         "flags": 0.0,
@@ -149,11 +151,13 @@
     "Speed group=0": {
       "channel": {
         "bit_count": 64.0,
+        "comment": "vehicle speed",
         "data_type": "FloatLE",
         "has_conversion": true,
         "is_master": false,
         "is_vlsd": false,
-        "name": "Speed"
+        "name": "Speed",
+        "unit": "km/h"
       },
       "conversion": {
         "flags": 0.0,
@@ -241,11 +245,13 @@
         },
         {
           "bit_count": 64.0,
+          "comment": "vehicle speed",
           "data_type": "FloatLE",
           "has_conversion": true,
           "is_master": false,
           "is_vlsd": false,
-          "name": "Speed"
+          "name": "Speed",
+          "unit": "km/h"
         },
         {
           "bit_count": 64.0,
@@ -307,7 +313,14 @@
       "comment": "engine data",
       "master_channel": "Time",
       "name": "Engine",
-      "record_count": 6.0
+      "record_count": 6.0,
+      "source": {
+        "bus_type": "CAN",
+        "name": "CAN1",
+        "path": "Engine.CAN1",
+        "simulated": false,
+        "source_type": "BUS"
+      }
     },
     {
       "channel_names": [
@@ -392,6 +405,7 @@
           1.5,
           2.0
         ],
+        "unit": "km/h",
         "values": [
           5.0,
           7.0,
@@ -433,6 +447,7 @@
           1.5,
           2.0
         ],
+        "unit": "km/h",
         "values": [
           5.0,
           7.0,
@@ -452,6 +467,7 @@
           2.0,
           2.5
         ],
+        "unit": "km/h",
         "values": [
           0.0,
           1.0,
@@ -492,6 +508,7 @@
           2.0,
           2.5
         ],
+        "unit": "km/h",
         "values": [
           1.0,
           3.0,
@@ -559,6 +576,7 @@
           0.5,
           1.0
         ],
+        "unit": "km/h",
         "values": [
           3.0,
           5.0
@@ -1057,6 +1075,7 @@
           2.0,
           2.5
         ],
+        "unit": "km/h",
         "values": [
           1.0,
           3.0,
@@ -1082,6 +1101,7 @@
           0.0,
           0.5
         ],
+        "unit": "km/h",
         "values": [
           1.0,
           3.0
@@ -1098,6 +1118,7 @@
         "timestamps": [
           2.0
         ],
+        "unit": "km/h",
         "values": [
           9.0
         ]
@@ -1174,6 +1195,7 @@
           1.5,
           2.0
         ],
+        "unit": "km/h",
         "values": [
           5.0,
           7.0,
@@ -1194,6 +1216,7 @@
           1.5,
           2.0
         ],
+        "unit": "km/h",
         "values": [
           2.0,
           3.0,
@@ -1217,6 +1240,7 @@
           2.0,
           2.5
         ],
+        "unit": "km/h",
         "values": [
           0.0,
           1.0,
@@ -1242,6 +1266,7 @@
           2.0,
           2.5
         ],
+        "unit": "km/h",
         "values": [
           9.0,
           11.0
@@ -1259,6 +1284,7 @@
           2.0,
           2.5
         ],
+        "unit": "km/h",
         "values": [
           4.0,
           5.0
@@ -1277,6 +1303,7 @@
       "read": {
         "name": "Speed",
         "timestamps": [],
+        "unit": "km/h",
         "values": []
       },
       "values": []
@@ -1289,6 +1316,7 @@
       "read": {
         "name": "Speed",
         "timestamps": [],
+        "unit": "km/h",
         "values": []
       },
       "values": []

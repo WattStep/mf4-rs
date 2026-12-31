@@ -825,6 +825,35 @@ class MdfWriter:
         r"""
         Set a channel group's comment.
         """
+    def set_channel_group_source(self, group_id: builtins.str, source_type: builtins.str, bus_type: builtins.str, name: typing.Optional[builtins.str] = None, path: typing.Optional[builtins.str] = None) -> None:
+        r"""
+        Set what a channel group's records come from.
+        
+        Parameters
+        ----------
+        group_id : str
+        source_type : str
+            As :py:attr:`SourceInfo.source_type`: ``"OTHER"``, ``"ECU"``,
+            ``"BUS"``, ``"IO"``, ``"TOOL"`` or ``"USER"``.
+        bus_type : str
+            As :py:attr:`SourceInfo.bus_type`: ``"NONE"``, ``"OTHER"``,
+            ``"CAN"``, ``"LIN"``, ``"MOST"``, ``"FLEXRAY"``, ``"K_LINE"``,
+            ``"ETHERNET"`` or ``"USB"``.
+        name : Optional[str]
+        path : Optional[str]
+        """
+    def set_channel_unit(self, channel_id: builtins.str, unit: builtins.str) -> None:
+        r"""
+        Set a channel's physical unit.
+        """
+    def set_channel_comment(self, channel_id: builtins.str, comment: builtins.str) -> None:
+        r"""
+        Set a channel's comment.
+        """
+    def set_file_comment(self, comment: builtins.str) -> None:
+        r"""
+        Set the comment of the file.
+        """
     def add_channel(self, group_id: builtins.str, name: builtins.str, data_type: builtins.str) -> builtins.str:
         r"""
         Add a channel of the given data type (default width) and return its id.

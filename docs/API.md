@@ -373,14 +373,17 @@ and `finalize()` closes it. TypeScript runs in wasm without a filesystem:
 |---|---|---|
 | 1 | `init_mdf_file()` | Write the file header. Stamps the current time (not in TypeScript). |
 | | `set_start_time(ns)` | Set the measurement start, nanoseconds since the Unix epoch. |
+| | `set_file_comment(comment)` | The comment of the file header. |
 | 2 | `add_channel_group(name?)` → id | |
 | | `set_channel_group_comment(group, comment)` | |
+| | `set_channel_group_source(group, source_type, bus_type, name?, path?)` | What the group's records come from. The types are the names of `SourceInfo`, e.g. `"BUS"` and `"CAN"`; others are refused. Rust takes `name` / `path` as `Option<&str>`; TypeScript takes `{ name, path }` as the last argument. |
 | 3 | `add_time_channel(group, name)` → id | 64-bit float master channel. Add it first. |
 | | `add_float_channel` / `add_float32_channel` | 64 / 32-bit float. |
 | | `add_int_channel` / `add_sint_channel` | 64-bit **unsigned** / **signed** integer. |
 | | `add_string_channel` | Variable-length UTF-8 text. |
 | | `add_channel(group, name, data_type)` | A channel by data-type name: `FloatLE`, `UnsignedIntegerLE`, `SignedIntegerLE` (each **32 bits** wide), a text type or `ByteArray` (variable-length channels; text in the type's own encoding). Other types, including the big-endian ones, can be read but not written and are refused. |
 | | `set_time_channel(channel)` | Mark an existing channel as the master. A group has one time channel: the previous one becomes an ordinary channel. A text or byte channel is refused. |
+| | `set_channel_unit(channel, unit)` / `set_channel_comment(channel, comment)` | |
 | | `add_linear_conversion(channel, offset, factor)` | `physical = offset + factor * raw`. Conversions can be added at any time, also while records are written, and apply to the channel's earlier records too. |
 | | `add_value_to_text_conversion(channel, mapping, default_text)` | `mapping` is a list of `(raw integer, text)` pairs. |
 | | `add_attachment(file_name, data, mime_type?, comment?, compress?)` → index | Embed a file (with its MD5 checksum; zlib-compressed when `compress`, default `false`). Any time after `init_mdf_file`, also while records are written. Returns its index in `attachments`. Rust takes every argument explicitly (`mime_type` / `comment` as `Option<&str>`, `compress` as `bool`); TypeScript takes `{ mimeType, comment, compress }` as a third argument. |
@@ -392,6 +395,10 @@ and `finalize()` closes it. TypeScript runs in wasm without a filesystem:
 | | `flush(sync?)` | Not in TypeScript. Write out everything and make every record so far readable; with `sync` (default `false`) also force it onto the physical disk. |
 | | `finish_data_block(group)` | |
 | 5 | `finalize()` | Also finishes the groups that are still open. |
+
+Units, comments, sources, conversions and attachments can be set at any time
+after what they belong to is added, also while records are written. Setting one
+again replaces it.
 
 Record values are plain values in Python and TypeScript (`float` / `int` /
 `str` / `bytes`; `number` / `bigint` / `string` / `Uint8Array`) and

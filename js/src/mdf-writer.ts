@@ -1,6 +1,6 @@
 import { getWasmModule, type WasmMdfWriter } from "./wasm-module";
 import { asBytes } from "./signal-util";
-import type { AttachmentOptions } from "./types";
+import type { AttachmentOptions, SourceOptions } from "./types";
 
 /**
  * A single record value: `number` for numeric channels, `string` for string
@@ -49,6 +49,34 @@ export class MdfWriter {
   /** Set a channel group's comment. */
   setChannelGroupComment(groupId: string, comment: string): void {
     this.#wasm.setChannelGroupComment(groupId, comment);
+  }
+
+  /**
+   * Set what a channel group's records come from. The types are the names that
+   * `SourceInfo` reports, e.g. `"BUS"` and `"CAN"`; others are refused.
+   */
+  setChannelGroupSource(
+    groupId: string,
+    sourceType: string,
+    busType: string,
+    options: SourceOptions = {},
+  ): void {
+    this.#wasm.setChannelGroupSource(groupId, sourceType, busType, options.name, options.path);
+  }
+
+  /** Set a channel's physical unit. */
+  setChannelUnit(channelId: string, unit: string): void {
+    this.#wasm.setChannelUnit(channelId, unit);
+  }
+
+  /** Set a channel's comment. */
+  setChannelComment(channelId: string, comment: string): void {
+    this.#wasm.setChannelComment(channelId, comment);
+  }
+
+  /** Set the comment of the file. */
+  setFileComment(comment: string): void {
+    this.#wasm.setFileComment(comment);
   }
 
   /**

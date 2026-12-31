@@ -87,6 +87,20 @@ impl SourceInfo {
         }
     }
 
+    /// The `si_type` value of a [`source_type_name`](Self::source_type_name).
+    pub(crate) fn source_type_value(name: &str) -> Result<u8, MdfError> {
+        (0..=5)
+            .find(|&value| Self::source_type_name(value) == name)
+            .ok_or_else(|| MdfError::InvalidArgument(format!("unknown source type '{name}'")))
+    }
+
+    /// The `si_bus_type` value of a [`bus_type_name`](Self::bus_type_name).
+    pub(crate) fn bus_type_value(name: &str) -> Result<u8, MdfError> {
+        (0..=8)
+            .find(|&value| Self::bus_type_name(value) == name)
+            .ok_or_else(|| MdfError::InvalidArgument(format!("unknown bus type '{name}'")))
+    }
+
     /// Name of an `si_bus_type` value.
     pub(crate) fn bus_type_name(value: u8) -> &'static str {
         match value {

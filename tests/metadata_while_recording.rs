@@ -46,6 +46,9 @@ fn write_rows(w: &mut MdfWriter, group: &str, raw: bool, rows: std::ops::Range<u
 
 fn convert(w: &mut MdfWriter, speed: &str, state: &str) {
     w.add_linear_conversion(speed, -5.0, 0.5).unwrap();
+    w.set_channel_unit(speed, "rpm").unwrap();
+    w.set_channel_unit(speed, "km/h").unwrap();
+    w.set_channel_comment(speed, "of the vehicle").unwrap();
     w.add_value_to_text_conversion(state, &[(0, "off"), (1, "on")], "fault")
         .unwrap();
 }
@@ -58,6 +61,14 @@ fn check(path: &str, name: &str) {
         .map(|i| Some(DecodedValue::String(["off", "on", "fault"][i % 3].into())))
         .collect();
     let mdf = Mdf::from_file(path).unwrap();
+    let speed = mdf.channel("speed", name).unwrap().unwrap();
+    assert_eq!(
+        (speed.unit.as_deref(), speed.comment.as_deref()),
+        (Some("km/h"), Some("of the vehicle"))
+    );
+    let source = mdf.group(name).unwrap().unwrap().source.unwrap();
+    assert_eq!((source.source_type.as_str(), source.bus_type.as_str()), ("BUS", "CAN"));
+    assert_eq!((source.name.as_deref(), source.path), (Some(name), None));
     assert_eq!(mdf.values("t", &options).unwrap(), count_up(RECORDS));
     assert_eq!(mdf.values("speed", &options).unwrap(), speeds);
     assert_eq!(mdf.read("state", &options).unwrap().values, states);
@@ -99,8 +110,13 @@ fn run(scenario: Scenario) {
     );
     write_rows(&mut w, &first, raw, 20..25);
     convert(&mut w, &speed, &state);
+    w.set_file_comment("a recording").unwrap();
+    w.set_channel_group_source(&first, "BUS", "CAN", Some("first"), None)
+        .unwrap();
     let [second, speed, state] = add_group(&mut w, "second", raw);
     convert(&mut w, &speed, &state);
+    w.set_channel_group_source(&second, "BUS", "CAN", Some("second"), None)
+        .unwrap();
     for i in 0..RECORDS {
         write_rows(&mut w, &second, raw, i..i + 1);
         if (25..RECORDS).contains(&i) {
@@ -174,8 +190,14 @@ fn metadata_needs_a_header_and_a_known_channel() {
     let mut w = MdfWriter::new_from_writer(std::io::Cursor::new(Vec::new()));
     let refused = |result: Result<(), MdfError>| assert!(matches!(result, Err(MdfError::InvalidArgument(_))));
     refused(w.add_attachment("a", b"a", None, None, false).map(drop));
+    refused(w.set_file_comment("a"));
     w.init_mdf_file().unwrap();
-    let [group, ..] = add_group(&mut w, "g", false);
+    let [group, speed, _] = add_group(&mut w, "g", false);
     refused(w.add_linear_conversion(&group, 0.0, 1.0));
     refused(w.add_linear_conversion("cn_99", 0.0, 1.0));
+    refused(w.set_channel_unit(&group, "V"));
+    refused(w.set_channel_comment("cn_99", "a"));
+    refused(w.set_channel_group_source(&speed, "BUS", "CAN", None, None));
+    refused(w.set_channel_group_source(&group, "BUS", "UNKNOWN", None, None));
+    refused(w.set_channel_group_source(&group, "can", "CAN", None, None));
 }

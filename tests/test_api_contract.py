@@ -127,6 +127,8 @@ def info(obj, type_name):
         value = getattr(obj, field)
         if field == "channels":
             value = [info(c, "ChannelInfo") for c in value]
+        elif field == "source" and value is not None:
+            value = info(value, "SourceInfo")
         out[field] = value
     return out
 
@@ -328,6 +330,10 @@ def build_scenario_file(path, compression=False):
     w.add_channel(g, "Blob", "ByteArray")
     w.add_linear_conversion(speed, 1.0, 2.0)
     w.add_value_to_text_conversion(gear, [(0, "N"), (1, "D")], "?")
+    w.set_file_comment("a test")
+    w.set_channel_group_source(g, "BUS", "CAN", "CAN1", path="Engine.CAN1")
+    w.set_channel_unit(speed, "km/h")
+    w.set_channel_comment(speed, "vehicle speed")
     w.start_data_block(g)
     for i in range(6):
         w.write_record(g, [i * 0.5, float(i), i % 3, -i, i + 0.25, f"L{i}", f"\u00e9{i}", f"\u00fc\u20ac{i}", bytes([i, i + 1])])
