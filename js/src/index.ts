@@ -55,6 +55,7 @@ export type {
   ByteRange,
   AttachmentInfo,
   AttachmentOptions,
+  CanFrame,
   SourceOptions,
   SourceInfo,
 } from "./types";

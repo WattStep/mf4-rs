@@ -50,13 +50,13 @@
       "methods": [
         "init_mdf_file", "set_start_time",
         "set_file_comment",
-        "add_channel_group", "set_channel_group_comment", "set_channel_group_source",
+        "add_channel_group", "set_channel_group_comment", "set_channel_group_source", "add_can_group",
         "add_channel", "add_time_channel", "add_float_channel", "add_float32_channel",
         "add_int_channel", "add_sint_channel", "add_string_channel", "set_time_channel",
         "set_channel_unit", "set_channel_comment",
         "add_linear_conversion", "add_value_to_text_conversion",
         "add_attachment", "set_compression", "set_flush_interval",
-        "start_data_block", "write_record", "write_columns", "flush", "finish_data_block",
+        "start_data_block", "write_record", "write_columns", "write_can_frame", "flush", "finish_data_block",
         "finalize"
       ],
       "only": { "flush": ["rust", "python"], "set_flush_interval": ["rust", "python"] },
@@ -103,6 +103,10 @@
     "ReadOptions": {
       "fields": ["group", "start_time", "end_time", "start_record", "record_count", "raw"],
       "methods": { "rust": ["new", "group", "time", "records", "raw", "from_parts"], "python": [], "typescript": [] }
+    },
+    "CanFrame": {
+      "fields": ["time", "bus_channel", "id", "data", "extended", "transmitted"],
+      "methods": { "rust": ["new", "extended", "transmitted"], "python": [], "typescript": [] }
     },
     "TimeRange": {
       "fields": ["start", "end"],
@@ -161,7 +165,7 @@
     ],
     "rust": [
       "Mdf", "MdfIndex", "MdfReader", "MdfWriter", "Signal", "GroupInfo", "ChannelInfo",
-      "ConversionInfo", "GroupRef", "ReadOptions", "TimeRange", "AttachmentInfo", "SourceInfo", "ColumnOptions", "ColumnReport", "RepairReport",
+      "ConversionInfo", "GroupRef", "ReadOptions", "CanFrame", "TimeRange", "AttachmentInfo", "SourceInfo", "ColumnOptions", "ColumnReport", "RepairReport",
       "ColumnData", "FileLayout", "MdfError", "DataType", "DecodedValue", "Source",
       "ByteRangeReader", "to_column_oriented", "cut_mdf_by_time", "cut_mdf_by_utc", "merge_files", "repair_file"
     ]

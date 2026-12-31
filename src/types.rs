@@ -442,6 +442,57 @@ pub struct ReadOptions {
     pub raw: bool,
 }
 
+/// A CAN frame for [`MdfWriter::write_can_frame`](crate::MdfWriter::write_can_frame).
+///
+/// ```
+/// use mf4_rs::CanFrame;
+/// let received = CanFrame::new(0.25, 1, 0x123, &[1, 2, 3]);
+/// let sent = CanFrame::new(0.5, 1, 0x18DA_F110, &[]).extended(true).transmitted(true);
+/// ```
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CanFrame<'a> {
+    /// Seconds since the start of the measurement.
+    pub time: f64,
+    /// Number of the CAN channel. By convention the first one is 1.
+    pub bus_channel: u8,
+    /// The CAN ID, without a flag for extended ones.
+    pub id: u32,
+    /// The data, up to 8 bytes.
+    pub data: &'a [u8],
+    /// The ID is an extended one, with 29 bits instead of 11.
+    pub extended: bool,
+    /// The frame was transmitted, not received.
+    pub transmitted: bool,
+}
+
+impl<'a> CanFrame<'a> {
+    /// A received frame with a standard ID.
+    pub fn new(time: f64, bus_channel: u8, id: u32, data: &'a [u8]) -> Self {
+        CanFrame {
+            time,
+            bus_channel,
+            id,
+            data,
+            extended: false,
+            transmitted: false,
+        }
+    }
+
+    /// Set whether the ID is an extended one.
+    pub fn extended(mut self, extended: bool) -> Self {
+        self.extended = extended;
+        self
+    }
+
+    /// Set whether the frame was transmitted.
+    pub fn transmitted(mut self, transmitted: bool) -> Self {
+        self.transmitted = transmitted;
+        self
+    }
+}
+
 /// What [`repair_file`](crate::repair_file) found.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]

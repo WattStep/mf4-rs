@@ -504,8 +504,11 @@ impl MdfWriter {
     where
         F: FnOnce(&mut ChannelBlock),
     {
-        let cn_id = self.next_id("cn");
-
+        if self.can_groups.contains(cg_id) {
+            return Err(MdfError::InvalidArgument(format!(
+                "a group for CAN frames takes no other channels ('{cg_id}')"
+            )));
+        }
         let mut ch = ChannelBlock::default();
         configure(&mut ch);
         let copied = layout == Layout::Copied;
@@ -542,6 +545,33 @@ impl MdfWriter {
             self.cg_offsets.insert(cg_id.to_string(), offset.max(end));
         }
 
+        let cn_id = self.write_channel(&ch)?;
+        let entry = self.cg_channels.entry(cg_id.to_string()).or_default();
+        entry.push(ch);
+        let idx = entry.len() - 1;
+        self.cg_channel_ids
+            .entry(cg_id.to_string())
+            .or_default()
+            .push(cn_id.clone());
+        self.channel_map.insert(cn_id.clone(), (cg_id.to_string(), idx));
+
+        match prev_cn_id {
+            None => {
+                let cg_cn_link_offset = 32;
+                self.update_block_link(cg_id, cg_cn_link_offset, &cn_id)?;
+            }
+            Some(prev_cn) => {
+                let prev_cn_next_link_offset = 24;
+                self.update_block_link(prev_cn, prev_cn_next_link_offset, &cn_id)?;
+            }
+        }
+        Ok(cn_id)
+    }
+
+    /// Write a `##CN` block and its name, and return its new id. Nothing links
+    /// it yet.
+    pub(super) fn write_channel(&mut self, ch: &ChannelBlock) -> Result<String, MdfError> {
+        let cn_id = self.next_id("cn");
         // Never serialize a placeholder `data` link for VLSD channels: the
         // in-memory sentinel (e.g. `ch.data = 1`) is not a valid block
         // address, and if the writer is finalized before `finish_data_block`
@@ -563,26 +593,6 @@ impl MdfWriter {
             let tx_pos = self.write_block_with_id(&tx_bytes, &tx_id)?;
             let name_link_offset = 40;
             self.update_link(cn_pos + name_link_offset, tx_pos)?;
-        }
-
-        let entry = self.cg_channels.entry(cg_id.to_string()).or_default();
-        entry.push(ch.clone());
-        let idx = entry.len() - 1;
-        self.cg_channel_ids
-            .entry(cg_id.to_string())
-            .or_default()
-            .push(cn_id.clone());
-        self.channel_map.insert(cn_id.clone(), (cg_id.to_string(), idx));
-
-        match prev_cn_id {
-            None => {
-                let cg_cn_link_offset = 32;
-                self.update_block_link(cg_id, cg_cn_link_offset, &cn_id)?;
-            }
-            Some(prev_cn) => {
-                let prev_cn_next_link_offset = 24;
-                self.update_block_link(prev_cn, prev_cn_next_link_offset, &cn_id)?;
-            }
         }
         Ok(cn_id)
     }

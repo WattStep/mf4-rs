@@ -2,7 +2,7 @@
 use super::data::{CG_CYCLE_COUNT, HEADER_LEN};
 use super::*;
 use crate::blocks::identification_block::IdentificationBlock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Seek, SeekFrom, Write};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -298,6 +298,7 @@ impl MdfWriter {
             cg_channels: HashMap::new(),
             cg_channel_ids: HashMap::new(),
             channel_map: HashMap::new(),
+            can_groups: HashSet::new(),
             cg_inval_bytes: HashMap::new(),
             started_groups: HashMap::new(),
         }

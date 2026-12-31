@@ -5,7 +5,7 @@ paths:
 
 # Writer (`src/writer/mdf_writer/`)
 
-- Split into `init.rs` (structure creation and linking), `data.rs` (record encoding and DT block management), `publish.rs` (making records readable while writing, `flush`, the interval), `compress.rs` (`set_compression`, the threads and their queue), `io.rs` (low-level file I/O, alignment, link patching), `vlsd.rs` and `simple.rs`
+- Split into `init.rs` (structure creation and linking), `data.rs` (record encoding and DT block management), `publish.rs` (making records readable while writing, `flush`, the interval), `compress.rs` (`set_compression`, the threads and their queue), `io.rs` (low-level file I/O, alignment, link patching), `vlsd.rs`, `can.rs` (raw CAN frames) and `simple.rs`
 - Guarantees: little-endian encoding, 8-byte alignment, zero-padding
 - `simple.rs` holds the **contract writer API** (name-based, shared by all three languages): `set_start_time(ns)`, `add_channel_group(name)`, `add_channel(group, name, DataType)`, `add_time_channel` / `add_float_channel` / `add_float32_channel` / `add_int_channel` / `add_sint_channel` / `add_string_channel`, `add_linear_conversion(channel, offset, factor)`, `add_value_to_text_conversion(channel, mapping, default)`, `start_data_block(group)`. Channel linking is tracked by the writer itself (`cg_channel_ids`), so the bindings keep no ID maps.
 - Underneath: the closure-based building blocks `add_channel_group_with(prev, |cg| …)`, `add_channel_with(cg, prev, |ch| …)`, `set_start_time_with(…)`, `write_linear_conversion` / `write_value_to_text_conversion`, `start_data_block_with(dg, cg, record_id_len, channels)` / `start_data_block_for_cg(cg, record_id_len)`
@@ -56,6 +56,12 @@ A reader, or a crash, may come at any instant: nothing in the file may refer to 
 - `##HL` and all `##DL` of a chain must agree on the equal-length flag, and `hl_zip_type` with the blocks: records of one byte are not transposed (`record_zip_type`)
 - `room_at` runs for every record. It must stay as cheap as it is without compression (hence `NO_BLOCK`)
 - The layout of a compressed file depends on how fast the threads are; only its contents do not. Tests must not count on block positions or numbers of writes
+
+## CAN frames (`can.rs`)
+
+- The layout is that of ASAM bus logging: `cg_flags` 0b110, path separator `.`, a `##SI` of type BUS / CAN, and a byte-array channel with `cn_flags` bit 10 whose members are linked from its `cn_composition`. asammdf needs the flags, the source and the names `CAN_DataFrame…` to see bus traffic. The ASAM document was not available: the layout follows asammdf and a CANedge file, which differs in packing the members into bits and storing the data bytes with variable length
+- The members are written with `write_channel` and are **not** in `cg_channels` / `cg_channel_ids`: the next `add_channel` would link into the structure, and the record encoder would expect a value for each. `can_groups` keeps other channels out
+- `DataBytes` has a fixed length, so no text (`has_text`) has to be published with the frames; it is the last member, so that a group for CAN FD can have longer records
 
 ## Building blocks
 

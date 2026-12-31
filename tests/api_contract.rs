@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use mf4_rs::{
-    AttachmentInfo, ChannelInfo, ConversionInfo, DataType, DecodedValue, GroupInfo, GroupRef, Mdf, MdfError, MdfIndex,
-    MdfWriter, ReadOptions, Signal, TimeRange,
+    AttachmentInfo, CanFrame, ChannelInfo, ConversionInfo, DataType, DecodedValue, GroupInfo, GroupRef, Mdf, MdfError,
+    MdfIndex, MdfWriter, ReadOptions, Signal, TimeRange,
 };
 use serde_json::Value;
 
@@ -82,7 +82,10 @@ fn public_fields(file: &str, type_name: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut inside = false;
     for line in text.lines() {
-        if line.starts_with(&format!("pub struct {type_name} {{")) {
+        if line
+            .strip_prefix(&format!("pub struct {type_name}"))
+            .is_some_and(|rest| rest.starts_with([' ', '<']))
+        {
             inside = true;
             continue;
         }
@@ -116,6 +119,7 @@ fn expected_class(spec: &Value) -> BTreeSet<String> {
 fn class_methods_match_the_contract() {
     let contract = contract();
     let writer_files = [
+        "src/writer/mdf_writer/can.rs",
         "src/writer/mdf_writer/init.rs",
         "src/writer/mdf_writer/compress.rs",
         "src/writer/mdf_writer/data.rs",
@@ -159,6 +163,7 @@ fn type_fields_match_the_contract() {
         ("ChannelInfo", "src/types.rs"),
         ("ConversionInfo", "src/types.rs"),
         ("ReadOptions", "src/types.rs"),
+        ("CanFrame", "src/types.rs"),
         ("TimeRange", "src/types.rs"),
         ("AttachmentInfo", "src/types.rs"),
         ("SourceInfo", "src/types.rs"),
@@ -611,6 +616,17 @@ fn build_scenario_file(path: &Path, compression: bool) -> Result<(), MdfError> {
 
     let data: Vec<u8> = (0..200u32).map(|i| (i % 10) as u8).collect();
     w.add_attachment("data.bin", &data, None, None, true)?;
+
+    let g = w.add_can_group("CAN_DataFrame", None)?;
+    w.start_data_block(&g)?;
+    w.write_can_frame(&g, &CanFrame::new(0.25, 1, 0x7ff, &[]))?;
+    let sent = CanFrame::new(0.5, 2, 0x1fff_ffff, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    w.write_can_frame(&g, &sent.extended(true).transmitted(true))?;
+    w.finish_data_block(&g)?;
+    let g = w.add_can_group("CAN_ErrorFrame", Some("Errors"))?;
+    w.start_data_block(&g)?;
+    w.write_can_frame(&g, &CanFrame::new(0.75, 3, 0, &[]))?;
+    w.finish_data_block(&g)?;
 
     w.finalize()
 }

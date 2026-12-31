@@ -22,7 +22,7 @@ use crate::index::MdfIndex;
 use crate::parsing::decoder::DecodedValue;
 use crate::signal::Signal;
 use crate::types::{
-    AttachmentInfo, ChannelInfo, ConversionInfo, GroupInfo, GroupRef, ReadOptions, SourceInfo, TimeRange,
+    AttachmentInfo, CanFrame, ChannelInfo, ConversionInfo, GroupInfo, GroupRef, ReadOptions, SourceInfo, TimeRange,
 };
 use crate::writer::{ColumnData, MdfWriter};
 
@@ -1561,6 +1561,57 @@ impl PyMdfWriter {
             .write_plain_record(group_id, values.len(), |i, data_type| {
                 record_value(&values[i], data_type, i)
             })
+    }
+
+    /// Add a channel group for raw CAN frames, in the layout of ASAM bus
+    /// logging, and return its id. Then call :py:meth:`start_data_block` and
+    /// :py:meth:`write_can_frame`.
+    ///
+    /// Parameters
+    /// ----------
+    /// frame_type : str
+    ///     ``"CAN_DataFrame"``, or ``"CAN_ErrorFrame"`` for error frames, which
+    ///     belong in a group of their own.
+    /// name : Optional[str]
+    ///     Name of the group; ``frame_type`` if not given.
+    #[pyo3(signature = (frame_type, name=None))]
+    fn add_can_group(&mut self, frame_type: &str, name: Option<&str>) -> PyResult<String> {
+        Ok(self.writer()?.add_can_group(frame_type, name)?)
+    }
+
+    /// Append one CAN frame to a group of :py:meth:`add_can_group`.
+    ///
+    /// Parameters
+    /// ----------
+    /// group_id : str
+    /// time : float
+    ///     Seconds since the start of the measurement.
+    /// bus_channel : int
+    ///     Number of the CAN channel. By convention the first one is 1.
+    /// id : int
+    ///     The CAN ID, without a flag for extended ones.
+    /// data : bytes
+    ///     Up to 8 bytes.
+    /// extended : bool
+    ///     The ID has 29 bits instead of 11.
+    /// transmitted : bool
+    ///     The frame was transmitted, not received.
+    #[pyo3(signature = (group_id, time, bus_channel, id, data, extended=false, transmitted=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn write_can_frame(
+        &mut self,
+        group_id: &str,
+        time: f64,
+        bus_channel: u8,
+        id: u32,
+        data: &Bound<'_, pyo3::types::PyBytes>,
+        extended: bool,
+        transmitted: bool,
+    ) -> PyResult<()> {
+        let frame = CanFrame::new(time, bus_channel, id, data.as_bytes())
+            .extended(extended)
+            .transmitted(transmitted);
+        Ok(self.writer()?.write_can_frame(group_id, &frame)?)
     }
 
     /// Append many records at once from one numpy array per channel (the fast

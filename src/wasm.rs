@@ -1296,6 +1296,42 @@ impl WasmMdfWriter {
             })
     }
 
+    /// Add a channel group for raw CAN frames; `frame_type` is
+    /// `"CAN_DataFrame"` or `"CAN_ErrorFrame"`.
+    #[wasm_bindgen(js_name = addCanGroup)]
+    pub fn add_can_group(&mut self, frame_type: &str, name: Option<String>) -> Result<String, JsError> {
+        self.writer_mut()?
+            .add_can_group(frame_type, name.as_deref())
+            .map_err(err_to_js)
+    }
+
+    /// Append one CAN frame to a group of `addCanGroup`.
+    #[wasm_bindgen(js_name = writeCanFrame)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_can_frame(
+        &mut self,
+        group_id: &str,
+        time: f64,
+        bus_channel: f64,
+        id: f64,
+        data: &[u8],
+        extended: bool,
+        transmitted: bool,
+    ) -> Result<(), JsError> {
+        // As integer arguments, values out of range would wrap around.
+        let whole = |name: &str, value: f64, max: u32| {
+            if value.fract() == 0.0 && (0.0..=f64::from(max)).contains(&value) {
+                return Ok(value as u32);
+            }
+            Err(JsError::new(&format!("{name} must be an integer from 0 to {max}")))
+        };
+        let bus_channel = whole("busChannel", bus_channel, u8::MAX.into())? as u8;
+        let frame = crate::CanFrame::new(time, bus_channel, whole("id", id, u32::MAX)?, data)
+            .extended(extended)
+            .transmitted(transmitted);
+        self.writer_mut()?.write_can_frame(group_id, &frame).map_err(err_to_js)
+    }
+
     /// Append many records at once from one typed array per channel
     /// (`Float64Array`, `Float32Array`, `BigUint64Array` or `BigInt64Array`,
     /// matching the channel), all of the same length.

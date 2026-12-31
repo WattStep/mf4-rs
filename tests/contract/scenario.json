@@ -55,7 +55,11 @@
     { "name": "Speed", "group": 0, "start_record": 4, "record_count": 1 },
     { "name": "Count", "group": 1 },
     { "name": "Speed", "group": 1 },
-    { "name": "Speed", "group": 4 }
+    { "name": "Speed", "group": 9 },
+    { "name": "CAN_DataFrame.ID" },
+    { "name": "CAN_DataFrame.DataBytes", "start_time": 0.5 },
+    { "name": "CAN_DataFrame.Dir", "group": "CAN_DataFrame" },
+    { "name": "CAN_ErrorFrame.BusChannel" }
   ],
   "read_many_cases": [
     { "names": ["Speed", "Gear", "Time", "Label"] },
@@ -67,7 +71,7 @@
     { "names": [] },
     { "names": ["Speed", "Time"], "group": 3 },
     { "names": ["Speed", "Count"], "group": 3 },
-    { "names": ["Speed"], "group": 4 }
+    { "names": ["Speed"], "group": 9 }
   ],
   "channel_cases": [
     { "name": "Speed" },
@@ -82,7 +86,7 @@
     { "name": "Speed", "group": 3 },
     { "name": "Speed", "group": 0 },
     { "name": "Count", "group": 1 },
-    { "name": "Speed", "group": 4 }
+    { "name": "Speed", "group": 9 }
   ],
   "attachment_cases": [0, 1, 2],
   "write_cases": {

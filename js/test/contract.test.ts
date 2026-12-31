@@ -23,6 +23,7 @@ import {
   Mdf,
   MdfIndex,
   MdfWriter,
+  type CanFrame,
   type ColumnOptions,
   type ReadOptions,
   type Signal,
@@ -135,7 +136,16 @@ test("option fields match the contract", () => {
     readChunkSize: true,
     shareIdenticalTime: true,
   };
+  const frame: Record<keyof CanFrame, true> = {
+    time: true,
+    busChannel: true,
+    id: true,
+    data: true,
+    extended: true,
+    transmitted: true,
+  };
   const fields = (type: string): string[] => contract.types[type]!.fields.map(camel);
+  assert.deepEqual(sorted(Object.keys(frame)), sorted(fields("CanFrame")));
   assert.deepEqual(sorted(Object.keys(read)), sorted([...fields("ReadOptions"), "source"]));
   assert.deepEqual(sorted(Object.keys(column)), sorted(fields("ColumnOptions")));
   assert.deepEqual(sorted(Object.keys(api.toColumnOriented(buildFile()).report)), sorted(fields("ColumnReport")));
@@ -372,6 +382,19 @@ function buildScenarioFile(compression = false): Uint8Array {
   w.finishDataBlock(g);
 
   w.addAttachment("data.bin", Uint8Array.from({ length: 200 }, (_, i) => i % 10), { compress: true });
+
+  g = w.addCanGroup("CAN_DataFrame");
+  w.startDataBlock(g);
+  w.writeCanFrame(g, { time: 0.25, busChannel: 1, id: 0x7ff, data: new Uint8Array() });
+  const data = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+  w.writeCanFrame(g, { time: 0.5, busChannel: 2, id: 0x1fffffff, data, extended: true, transmitted: true });
+  assert.throws(() => w.writeCanFrame(g, { time: 1, busChannel: 257, id: 1, data }), /busChannel/);
+  assert.throws(() => w.writeCanFrame(g, { time: 1, busChannel: 1, id: 0x800, data }), /11 bits/);
+  w.finishDataBlock(g);
+  g = w.addCanGroup("CAN_ErrorFrame", "Errors");
+  w.startDataBlock(g);
+  w.writeCanFrame(g, { time: 0.75, busChannel: 3, id: 0, data: new Uint8Array() });
+  w.finishDataBlock(g);
 
   const bytes = w.finalize();
   w.dispose();

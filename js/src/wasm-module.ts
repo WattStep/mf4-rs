@@ -218,6 +218,16 @@ export interface WasmMdfWriter {
   startDataBlock(group_id: string): void;
   writeRecord(group_id: string, values: unknown): void;
   writeColumns(group_id: string, columns: unknown): void;
+  addCanGroup(frame_type: string, name: string | undefined): string;
+  writeCanFrame(
+    group_id: string,
+    time: number,
+    bus_channel: number,
+    id: number,
+    data: Uint8Array,
+    extended: boolean,
+    transmitted: boolean,
+  ): void;
 }
 
 export interface WasmMdfWriterConstructor {
