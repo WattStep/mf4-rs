@@ -1138,6 +1138,41 @@ impl WasmMdfWriter {
             .map_err(err_to_js)
     }
 
+    /// Set what a channel group's records come from.
+    #[wasm_bindgen(js_name = setChannelGroupSource)]
+    pub fn set_channel_group_source(
+        &mut self,
+        group_id: &str,
+        source_type: &str,
+        bus_type: &str,
+        name: Option<String>,
+        path: Option<String>,
+    ) -> Result<(), JsError> {
+        self.writer_mut()?
+            .set_channel_group_source(group_id, source_type, bus_type, name.as_deref(), path.as_deref())
+            .map_err(err_to_js)
+    }
+
+    /// Set a channel's physical unit.
+    #[wasm_bindgen(js_name = setChannelUnit)]
+    pub fn set_channel_unit(&mut self, channel_id: &str, unit: &str) -> Result<(), JsError> {
+        self.writer_mut()?.set_channel_unit(channel_id, unit).map_err(err_to_js)
+    }
+
+    /// Set a channel's comment.
+    #[wasm_bindgen(js_name = setChannelComment)]
+    pub fn set_channel_comment(&mut self, channel_id: &str, comment: &str) -> Result<(), JsError> {
+        self.writer_mut()?
+            .set_channel_comment(channel_id, comment)
+            .map_err(err_to_js)
+    }
+
+    /// Set the comment of the file.
+    #[wasm_bindgen(js_name = setFileComment)]
+    pub fn set_file_comment(&mut self, comment: &str) -> Result<(), JsError> {
+        self.writer_mut()?.set_file_comment(comment).map_err(err_to_js)
+    }
+
     /// Add a channel of the given canonical data type (e.g. `"FloatLE"`).
     #[wasm_bindgen(js_name = addChannel)]
     pub fn add_channel(&mut self, group_id: &str, name: &str, data_type: &str) -> Result<String, JsError> {

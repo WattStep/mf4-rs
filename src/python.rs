@@ -1361,6 +1361,49 @@ impl PyMdfWriter {
         Ok(self.writer()?.set_channel_group_comment(group_id, comment)?)
     }
 
+    /// Set what a channel group's records come from.
+    ///
+    /// Parameters
+    /// ----------
+    /// group_id : str
+    /// source_type : str
+    ///     As :py:attr:`SourceInfo.source_type`: ``"OTHER"``, ``"ECU"``,
+    ///     ``"BUS"``, ``"IO"``, ``"TOOL"`` or ``"USER"``.
+    /// bus_type : str
+    ///     As :py:attr:`SourceInfo.bus_type`: ``"NONE"``, ``"OTHER"``,
+    ///     ``"CAN"``, ``"LIN"``, ``"MOST"``, ``"FLEXRAY"``, ``"K_LINE"``,
+    ///     ``"ETHERNET"`` or ``"USB"``.
+    /// name : Optional[str]
+    /// path : Optional[str]
+    #[pyo3(signature = (group_id, source_type, bus_type, name=None, path=None))]
+    fn set_channel_group_source(
+        &mut self,
+        group_id: &str,
+        source_type: &str,
+        bus_type: &str,
+        name: Option<&str>,
+        path: Option<&str>,
+    ) -> PyResult<()> {
+        Ok(self
+            .writer()?
+            .set_channel_group_source(group_id, source_type, bus_type, name, path)?)
+    }
+
+    /// Set a channel's physical unit.
+    fn set_channel_unit(&mut self, channel_id: &str, unit: &str) -> PyResult<()> {
+        Ok(self.writer()?.set_channel_unit(channel_id, unit)?)
+    }
+
+    /// Set a channel's comment.
+    fn set_channel_comment(&mut self, channel_id: &str, comment: &str) -> PyResult<()> {
+        Ok(self.writer()?.set_channel_comment(channel_id, comment)?)
+    }
+
+    /// Set the comment of the file.
+    fn set_file_comment(&mut self, comment: &str) -> PyResult<()> {
+        Ok(self.writer()?.set_file_comment(comment)?)
+    }
+
     /// Add a channel of the given data type (default width) and return its id.
     ///
     /// Parameters

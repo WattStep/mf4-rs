@@ -811,7 +811,13 @@ fn blocks_can_be_followed_at_any_time() {
                         w.flush(random(4) == 0).unwrap();
                         check_recorded(as_finished(shared.bytes()), &groups);
                     }
-                    17 => w.set_channel_group_comment(&groups[g].id, "in the middle").unwrap(),
+                    17 => match random(3) {
+                        0 => w.set_channel_group_comment(&groups[g].id, "in the middle").unwrap(),
+                        1 => w.set_channel_unit(&groups[g].v, "V").unwrap(),
+                        _ => w
+                            .set_channel_group_source(&groups[g].id, "TOOL", "NONE", Some("a tool"), None)
+                            .unwrap(),
+                    },
                     20 => w.add_linear_conversion(&groups[g].v, 0.0, 1.0).unwrap(),
                     21 => drop(
                         w.add_attachment("b.txt", &vec![b'#'; random(90)], None, None, false)

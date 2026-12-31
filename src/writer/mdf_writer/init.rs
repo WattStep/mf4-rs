@@ -9,7 +9,9 @@ use crate::blocks::file_history_block::{FileHistoryBlock, file_history_comment, 
 use crate::blocks::header_block::HeaderBlock;
 use crate::blocks::identification_block::{IdentificationBlock, UNFINALIZED_CYCLE_COUNTERS, UNFINALIZED_ID};
 use crate::blocks::metadata_block::MetadataBlock;
+use crate::blocks::source_block::SourceBlock;
 use crate::blocks::text_block::TextBlock;
+use crate::types::SourceInfo;
 
 /// Block id of the writer's own `##FH` entry.
 const FILE_HISTORY_ID: &str = "fh_block";
@@ -380,33 +382,73 @@ impl MdfWriter {
         Ok((cc_id, pos))
     }
 
-    /// Write a `##TX` block holding `name` and link it as the channel group's
-    /// `acq_name_addr`.
-    ///
-    /// The MDF 4 specification places the acquisition name link at offset 40
-    /// (the third link slot) inside the `##CG` block.
-    pub fn set_channel_group_name(&mut self, cg_id: &str, name: &str) -> Result<(), MdfError> {
-        self.check_group_id(cg_id)?;
-        let tx_id = format!("tx_cg_name_{cg_id}");
-        let tx_block = TextBlock::new(name);
-        let tx_bytes = tx_block.to_bytes()?;
-        self.write_block_with_id(&tx_bytes, &tx_id)?;
-        let acq_name_link_offset = 40;
-        self.update_block_link(cg_id, acq_name_link_offset, &tx_id)
+    /// Write a `##TX` block holding `text` and set the link at `link_offset` of
+    /// the block `owner` to it. `kind` keeps the texts of one owner apart.
+    fn set_text(&mut self, owner: &str, link_offset: u64, kind: &str, text: &str) -> Result<(), MdfError> {
+        let tx_id = format!("tx_{kind}_{owner}");
+        self.write_block_with_id(&TextBlock::new(text).to_bytes()?, &tx_id)?;
+        self.update_block_link(owner, link_offset, &tx_id)
     }
 
-    /// Write a `##TX` block holding `comment` and link it as the channel
-    /// group's `comment_addr`.
-    ///
-    /// The comment link is at offset 64 inside the `##CG` block.
+    /// Set the name of a channel group (`cg_tx_acq_name`).
+    pub fn set_channel_group_name(&mut self, cg_id: &str, name: &str) -> Result<(), MdfError> {
+        self.check_group_id(cg_id)?;
+        self.set_text(cg_id, 40, "cg_name", name)
+    }
+
+    /// Set the comment of a channel group, before or while records are written.
     pub fn set_channel_group_comment(&mut self, cg_id: &str, comment: &str) -> Result<(), MdfError> {
         self.check_group_id(cg_id)?;
-        let tx_id = format!("tx_cg_comment_{cg_id}");
-        let tx_block = TextBlock::new(comment);
-        let tx_bytes = tx_block.to_bytes()?;
-        self.write_block_with_id(&tx_bytes, &tx_id)?;
-        let comment_link_offset = 64;
-        self.update_block_link(cg_id, comment_link_offset, &tx_id)
+        self.set_text(cg_id, 64, "cg_comment", comment)
+    }
+
+    /// Set the acquisition source of a channel group, before or while records
+    /// are written: what its records come from.
+    ///
+    /// `source_type` and `bus_type` are the names that
+    /// [`SourceInfo`] reports, e.g. `"BUS"` and `"CAN"`, or `"TOOL"` and
+    /// `"NONE"`; others are refused.
+    pub fn set_channel_group_source(
+        &mut self,
+        cg_id: &str,
+        source_type: &str,
+        bus_type: &str,
+        name: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<(), MdfError> {
+        self.check_group_id(cg_id)?;
+        let mut source = SourceBlock {
+            source_type: SourceInfo::source_type_value(source_type)?,
+            bus_type: SourceInfo::bus_type_value(bus_type)?,
+            ..Default::default()
+        };
+        if let Some(name) = name {
+            source.name_addr = self.write_block(&TextBlock::new(name).to_bytes()?)?;
+        }
+        if let Some(path) = path {
+            source.path_addr = self.write_block(&TextBlock::new(path).to_bytes()?)?;
+        }
+        let si_id = format!("si_{cg_id}");
+        self.write_block_with_id(&source.to_bytes()?, &si_id)?;
+        self.update_block_link(cg_id, 48, &si_id)
+    }
+
+    /// Set the physical unit of a channel, before or while records are written.
+    pub fn set_channel_unit(&mut self, cn_id: &str, unit: &str) -> Result<(), MdfError> {
+        self.check_channel_id(cn_id)?;
+        self.set_text(cn_id, 72, "cn_unit", unit)
+    }
+
+    /// Set the comment of a channel, before or while records are written.
+    pub fn set_channel_comment(&mut self, cn_id: &str, comment: &str) -> Result<(), MdfError> {
+        self.check_channel_id(cn_id)?;
+        self.set_text(cn_id, 80, "cn_comment", comment)
+    }
+
+    /// Set the comment of the file, before or while records are written.
+    pub fn set_file_comment(&mut self, comment: &str) -> Result<(), MdfError> {
+        self.check_initialized("set_file_comment")?;
+        self.set_text("hd_block", 64, "hd_comment", comment)
     }
 
     /// Adds a channel block to the specified channel group and links it.

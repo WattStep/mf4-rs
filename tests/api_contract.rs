@@ -558,6 +558,10 @@ fn build_scenario_file(path: &Path, compression: bool) -> Result<(), MdfError> {
     w.add_channel(&g, "Blob", DataType::ByteArray)?;
     w.add_linear_conversion(&speed, 1.0, 2.0)?;
     w.add_value_to_text_conversion(&gear, &[(0, "N"), (1, "D")], "?")?;
+    w.set_file_comment("a test")?;
+    w.set_channel_group_source(&g, "BUS", "CAN", Some("CAN1"), Some("Engine.CAN1"))?;
+    w.set_channel_unit(&speed, "km/h")?;
+    w.set_channel_comment(&speed, "vehicle speed")?;
     w.start_data_block(&g)?;
     for i in 0..6u8 {
         w.write_record(

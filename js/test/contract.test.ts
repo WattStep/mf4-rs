@@ -340,6 +340,10 @@ function buildScenarioFile(compression = false): Uint8Array {
   w.addChannel(g, "Blob", "ByteArray");
   w.addLinearConversion(speed, 1, 2);
   w.addValueToTextConversion(gear, [[0, "N"], [1, "D"]], "?");
+  w.setFileComment("a test");
+  w.setChannelGroupSource(g, "BUS", "CAN", { name: "CAN1", path: "Engine.CAN1" });
+  w.setChannelUnit(speed, "km/h");
+  w.setChannelComment(speed, "vehicle speed");
   w.startDataBlock(g);
   for (let i = 0; i < 6; i++) {
     w.writeRecord(g, [i * 0.5, i, i % 3, -i, i + 0.25, `L${i}`, `é${i}`, `ü€${i}`, new Uint8Array([i, i + 1])]);

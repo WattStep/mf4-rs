@@ -173,6 +173,14 @@ export interface AttachmentInfo {
   md5?: string;
 }
 
+/** Options of `MdfWriter.setChannelGroupSource`. */
+export interface SourceOptions {
+  /** Name of the source, e.g. of the ECU or the bus. */
+  name?: string;
+  /** Tool-specific path of the source. */
+  path?: string;
+}
+
 /** Options of `MdfWriter.addAttachment`. */
 export interface AttachmentOptions {
   /** MIME content type, e.g. `"text/plain"`. */

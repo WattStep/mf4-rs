@@ -194,6 +194,16 @@ export interface WasmMdfWriter {
   initMdfFile(): void;
   setStartTime(abs_time_ns: bigint): void;
   setChannelGroupComment(group_id: string, comment: string): void;
+  setChannelGroupSource(
+    group_id: string,
+    source_type: string,
+    bus_type: string,
+    name: string | undefined,
+    path: string | undefined,
+  ): void;
+  setChannelUnit(channel_id: string, unit: string): void;
+  setChannelComment(channel_id: string, comment: string): void;
+  setFileComment(comment: string): void;
   setTimeChannel(channel_id: string): void;
   addLinearConversion(channel_id: string, offset: number, factor: number): void;
   addValueToTextConversion(channel_id: string, mapping: unknown, default_text: string): void;
