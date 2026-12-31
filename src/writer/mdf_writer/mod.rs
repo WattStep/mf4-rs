@@ -108,6 +108,12 @@ pub struct MdfWriter {
     /// before it: otherwise a power cut could leave the new link without the
     /// new block, and records that were safe could not be found.
     sync_used: bool,
+    /// The file's length when it was last forced onto the disk; 0 without
+    /// `sync`. Only blocks before it can be reached after a power cut.
+    synced_to: u64,
+    /// Links from those blocks to blocks behind them: `(position, address)`.
+    /// They are set once what they lead to is on the disk, too.
+    held_links: Vec<(u64, u64)>,
     /// The file's length when records were last published.
     published_at: u64,
     /// The bytes that the last publishing appended: `##SD` and `##DL` blocks.

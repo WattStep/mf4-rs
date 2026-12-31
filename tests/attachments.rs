@@ -39,11 +39,6 @@ fn write_file(path: &str) -> Result<(), MdfError> {
     })?;
     w.add_int_channel(&g, "Gear")?;
     w.start_data_block(&g)?;
-    // No attachment while a data block is open.
-    assert!(matches!(
-        w.add_attachment("x", b"x", None, None, false),
-        Err(MdfError::InvalidArgument(_))
-    ));
     for i in 0..10u64 {
         w.write_record(
             &g,
@@ -54,8 +49,9 @@ fn write_file(path: &str) -> Result<(), MdfError> {
             ],
         )?;
     }
-    w.finish_data_block(&g)?;
+    // Also while a data block is open.
     assert_eq!(w.add_attachment("empty.dat", b"", None, None, true)?, 2);
+    w.finish_data_block(&g)?;
     w.finalize()
 }
 

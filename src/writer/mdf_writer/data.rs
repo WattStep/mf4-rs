@@ -559,7 +559,8 @@ impl MdfWriter {
 
     /// Write the header of a group's first `##DT` block (not when compressing),
     /// and set the group's record layout. The block is linked at once unless
-    /// its records refer to variable-length values. The returned block has no
+    /// its records refer to variable-length values, or the group is already on
+    /// the disk and the block is not. The returned block has no
     /// encoders yet.
     fn open_block(
         &mut self,
@@ -587,7 +588,7 @@ impl MdfWriter {
             let mut data = BlockChain::new(link, None);
             data.positions.push(position);
             data.offsets.push(0);
-            if !has_text {
+            if !has_text && dg_position >= self.synced_to {
                 self.update_link(link, position)?;
                 (data.listed, data.reachable) = (1, 1);
             }
@@ -997,7 +998,10 @@ impl MdfWriter {
         if dt.record_count == 0 && (index >= listed || dt.data.last_list.is_none()) {
             // Replace the empty block: its header stays unused in the file.
             let position = self.write_dt_header()?;
-            if index < listed {
+            if index < listed && dt.data.link < self.synced_to {
+                // Until the next publishing, the link leads to the empty block.
+                (dt.data.listed, dt.data.reachable) = (0, 0);
+            } else if index < listed {
                 self.update_link(dt.data.link, position)?;
             }
             dt.start_pos = position;
@@ -1204,8 +1208,8 @@ impl MdfWriter {
         if !compressed {
             self.patch_lengths(dt, count)?;
         }
-        // The first block of records with text is not linked before.
-        if count > 1 || compressed || dt.has_text {
+        // Some first blocks are not linked before: see `open_block`.
+        if count > 1 || compressed || dt.data.reachable == 0 || dt.has_text {
             self.update_link(dt.data.link, data)?;
         }
         self.update_link(dt.cg_position + CG_CYCLE_COUNT, dt.records())?;
