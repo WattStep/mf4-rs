@@ -96,7 +96,7 @@ pub use parsing::decoder::DecodedValue;
 pub use repair::repair_file;
 pub use signal::Signal;
 pub use types::{AttachmentInfo, ChannelInfo, ConversionInfo, GroupInfo, SourceInfo};
-pub use types::{GroupRef, ReadOptions, RepairReport, TimeRange};
+pub use types::{CanFrame, GroupRef, ReadOptions, RepairReport, TimeRange};
 pub use writer::{ColumnData, MdfWriter};
 
 // Python bindings module

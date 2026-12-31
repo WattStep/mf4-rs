@@ -89,6 +89,8 @@ def test_option_keywords():
         assert keywords(cls.read, ["self", "name"]) == options
         assert keywords(cls.values, ["self", "name"]) == options
         assert keywords(cls.read_many, ["self", "names"]) == options
+    frame = set(CONTRACT["types"]["CanFrame"]["fields"])
+    assert keywords(mf4_rs.MdfWriter.write_can_frame, ["self", "group_id"]) == frame
     column = set(CONTRACT["types"]["ColumnOptions"]["fields"])
     assert keywords(mf4_rs.to_column_oriented, ["input_path", "output_path"]) == column
 
@@ -363,6 +365,16 @@ def build_scenario_file(path, compression=False):
     w.finish_data_block(g)
 
     w.add_attachment("data.bin", bytes(i % 10 for i in range(200)), compress=True)
+
+    g = w.add_can_group("CAN_DataFrame")
+    w.start_data_block(g)
+    w.write_can_frame(g, 0.25, 1, 0x7FF, b"")
+    w.write_can_frame(g, 0.5, 2, 0x1FFFFFFF, bytes(range(1, 9)), extended=True, transmitted=True)
+    w.finish_data_block(g)
+    g = w.add_can_group("CAN_ErrorFrame", name="Errors")
+    w.start_data_block(g)
+    w.write_can_frame(g, 0.75, 3, 0, b"")
+    w.finish_data_block(g)
 
     w.finalize()
 

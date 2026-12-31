@@ -377,6 +377,7 @@ and `finalize()` closes it. TypeScript runs in wasm without a filesystem:
 | 2 | `add_channel_group(name?)` → id | |
 | | `set_channel_group_comment(group, comment)` | |
 | | `set_channel_group_source(group, source_type, bus_type, name?, path?)` | What the group's records come from. The types are the names of `SourceInfo`, e.g. `"BUS"` and `"CAN"`; others are refused. Rust takes `name` / `path` as `Option<&str>`; TypeScript takes `{ name, path }` as the last argument. |
+| | `add_can_group(frame_type, name?)` → id | A group for raw CAN frames, see [below](#can-frames). |
 | 3 | `add_time_channel(group, name)` → id | 64-bit float master channel. Add it first. |
 | | `add_float_channel` / `add_float32_channel` | 64 / 32-bit float. |
 | | `add_int_channel` / `add_sint_channel` | 64-bit **unsigned** / **signed** integer. |
@@ -392,6 +393,7 @@ and `finalize()` closes it. TypeScript runs in wasm without a filesystem:
 | 4 | `start_data_block(group)` | After all channels of the group. Several groups may be open and written in turn; write batches then, or use `set_compression`: each switch starts a new block in the file, and listing these blocks while writing makes the file larger still (by a quarter for two groups of 24-byte records that alternate record by record). A group that already has records cannot be started again. |
 | | `write_record(group, values)` | One value per channel, in the order the channels were added. |
 | | `write_columns(group, columns)` | Many records at once: one typed array per channel. The fast path. |
+| | `write_can_frame(group, frame)` | One CAN frame to a group of `add_can_group`. |
 | | `flush(sync?)` | Not in TypeScript. Write out everything and make every record so far readable; with `sync` (default `false`) also force it onto the physical disk. |
 | | `finish_data_block(group)` | |
 | 5 | `finalize()` | Also finishes the groups that are still open. |
@@ -399,6 +401,40 @@ and `finalize()` closes it. TypeScript runs in wasm without a filesystem:
 Units, comments, sources, conversions and attachments can be set at any time
 after what they belong to is added, also while records are written. Setting one
 again replaces it.
+
+### CAN frames
+
+`add_can_group` makes a channel group in the layout of ASAM bus logging, by
+which other tools recognise raw CAN traffic. `frame_type` is `"CAN_DataFrame"`,
+or `"CAN_ErrorFrame"` for error frames, which belong in a group of their own; it
+is also the default name. Its channels are fixed: `Timestamp` (the time), and
+the structure `CAN_DataFrame` with the members
+
+| Member | |
+|---|---|
+| `CAN_DataFrame.BusChannel` | number of the CAN channel |
+| `CAN_DataFrame.ID` | without the bit that marks extended IDs |
+| `CAN_DataFrame.IDE` | 1 for an extended (29-bit) ID |
+| `CAN_DataFrame.DLC`, `.DataLength` | number of data bytes, 0 to 8 |
+| `CAN_DataFrame.DataBytes` | always 8 bytes, filled up with zeros: use `DataLength` |
+| `CAN_DataFrame.Dir` | 0 received, 1 transmitted |
+
+A **`CanFrame`** has `time` (seconds), `bus_channel`, `id`, `data`, and
+`extended` and `transmitted` (default `false`). Rust builds one with
+`CanFrame::new(time, bus_channel, id, data).extended(true)`, Python takes the
+fields as arguments of `write_can_frame`, TypeScript takes an object. More than
+8 data bytes and IDs that do not fit are refused. CAN FD and remote frames are
+not supported.
+
+The layout was checked with asammdf, which also decodes signals from such a file
+with a DBC, and against a file of a CANedge logger. It was not checked against
+the ASAM document or with Vector tools.
+
+```python
+g = w.add_can_group("CAN_DataFrame")
+w.start_data_block(g)
+w.write_can_frame(g, 0.25, 1, 0x123, b"\x01\x02", transmitted=True)
+```
 
 Record values are plain values in Python and TypeScript (`float` / `int` /
 `str` / `bytes`; `number` / `bigint` / `string` / `Uint8Array`) and

@@ -21,6 +21,9 @@ pub(crate) const CN_FLAGS_INVALIDATION: u32 = 0b11;
 /// `cn_flags` bit 3: `min_raw_value` and `max_raw_value` hold the value range.
 pub(crate) const CN_FLAG_RANGE_VALID: u32 = 1 << 3;
 
+/// `cn_flags` bit 10: the channel describes a bus event, such as a CAN frame.
+pub(crate) const CN_FLAG_BUS_EVENT: u32 = 1 << 10;
+
 /// `cn_flags` bit 12: three `cn_default_x` links follow the attachment links.
 pub const CN_FLAG_DEFAULT_X: u32 = 1 << 12;
 

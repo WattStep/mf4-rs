@@ -38,7 +38,25 @@
     "Time",
     "Value",
     "Time",
-    "Speed"
+    "Speed",
+    "Timestamp",
+    "CAN_DataFrame",
+    "CAN_DataFrame.BusChannel",
+    "CAN_DataFrame.ID",
+    "CAN_DataFrame.IDE",
+    "CAN_DataFrame.DLC",
+    "CAN_DataFrame.DataLength",
+    "CAN_DataFrame.DataBytes",
+    "CAN_DataFrame.Dir",
+    "Timestamp",
+    "CAN_ErrorFrame",
+    "CAN_ErrorFrame.BusChannel",
+    "CAN_ErrorFrame.ID",
+    "CAN_ErrorFrame.IDE",
+    "CAN_ErrorFrame.DLC",
+    "CAN_ErrorFrame.DataLength",
+    "CAN_ErrorFrame.DataBytes",
+    "CAN_ErrorFrame.Dir"
   ],
   "channels": {
     "Blob": {
@@ -187,7 +205,7 @@
         1.0
       ]
     },
-    "Speed group=4": {
+    "Speed group=9": {
       "conversion": "error: channel not found",
       "time_range": "error: channel not found"
     },
@@ -392,11 +410,207 @@
       "master_channel": "Time",
       "name": "Engine",
       "record_count": 2.0
+    },
+    {
+      "channel_names": [
+        "Timestamp",
+        "CAN_DataFrame",
+        "CAN_DataFrame.BusChannel",
+        "CAN_DataFrame.ID",
+        "CAN_DataFrame.IDE",
+        "CAN_DataFrame.DLC",
+        "CAN_DataFrame.DataLength",
+        "CAN_DataFrame.DataBytes",
+        "CAN_DataFrame.Dir"
+      ],
+      "channels": [
+        {
+          "bit_count": 64.0,
+          "data_type": "FloatLE",
+          "has_conversion": false,
+          "is_master": true,
+          "is_vlsd": false,
+          "name": "Timestamp",
+          "unit": "s"
+        },
+        {
+          "bit_count": 136.0,
+          "data_type": "ByteArray",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_DataFrame"
+        },
+        {
+          "bit_count": 8.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_DataFrame.BusChannel"
+        },
+        {
+          "bit_count": 29.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_DataFrame.ID"
+        },
+        {
+          "bit_count": 1.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_DataFrame.IDE"
+        },
+        {
+          "bit_count": 4.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_DataFrame.DLC"
+        },
+        {
+          "bit_count": 7.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_DataFrame.DataLength"
+        },
+        {
+          "bit_count": 64.0,
+          "data_type": "ByteArray",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_DataFrame.DataBytes"
+        },
+        {
+          "bit_count": 1.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_DataFrame.Dir"
+        }
+      ],
+      "master_channel": "Timestamp",
+      "name": "CAN_DataFrame",
+      "record_count": 2.0,
+      "source": {
+        "bus_type": "CAN",
+        "name": "CAN",
+        "path": "CAN",
+        "simulated": false,
+        "source_type": "BUS"
+      }
+    },
+    {
+      "channel_names": [
+        "Timestamp",
+        "CAN_ErrorFrame",
+        "CAN_ErrorFrame.BusChannel",
+        "CAN_ErrorFrame.ID",
+        "CAN_ErrorFrame.IDE",
+        "CAN_ErrorFrame.DLC",
+        "CAN_ErrorFrame.DataLength",
+        "CAN_ErrorFrame.DataBytes",
+        "CAN_ErrorFrame.Dir"
+      ],
+      "channels": [
+        {
+          "bit_count": 64.0,
+          "data_type": "FloatLE",
+          "has_conversion": false,
+          "is_master": true,
+          "is_vlsd": false,
+          "name": "Timestamp",
+          "unit": "s"
+        },
+        {
+          "bit_count": 136.0,
+          "data_type": "ByteArray",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_ErrorFrame"
+        },
+        {
+          "bit_count": 8.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_ErrorFrame.BusChannel"
+        },
+        {
+          "bit_count": 29.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_ErrorFrame.ID"
+        },
+        {
+          "bit_count": 1.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_ErrorFrame.IDE"
+        },
+        {
+          "bit_count": 4.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_ErrorFrame.DLC"
+        },
+        {
+          "bit_count": 7.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_ErrorFrame.DataLength"
+        },
+        {
+          "bit_count": 64.0,
+          "data_type": "ByteArray",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_ErrorFrame.DataBytes"
+        },
+        {
+          "bit_count": 1.0,
+          "data_type": "UnsignedIntegerLE",
+          "has_conversion": false,
+          "is_master": false,
+          "is_vlsd": false,
+          "name": "CAN_ErrorFrame.Dir"
+        }
+      ],
+      "master_channel": "Timestamp",
+      "name": "Errors",
+      "record_count": 1.0,
+      "source": {
+        "bus_type": "CAN",
+        "name": "CAN",
+        "path": "CAN",
+        "simulated": false,
+        "source_type": "BUS"
+      }
     }
   ],
   "read_many": {
     "": [],
-    "Speed group=4": "error: channel not found",
+    "Speed group=9": "error: channel not found",
     "Speed,Blob,Speed start_time=1 end_time=2": [
       {
         "name": "Speed",
@@ -749,6 +963,79 @@
         null,
         null,
         null
+      ]
+    },
+    "CAN_DataFrame.DataBytes start_time=0.5": {
+      "read": {
+        "name": "CAN_DataFrame.DataBytes",
+        "timestamps": [
+          0.5
+        ],
+        "values": [
+          {
+            "bytes": [
+              1.0,
+              2.0,
+              3.0,
+              4.0,
+              5.0,
+              6.0,
+              7.0,
+              8.0
+            ]
+          }
+        ]
+      },
+      "values": [
+        null
+      ]
+    },
+    "CAN_DataFrame.Dir group=CAN_DataFrame": {
+      "read": {
+        "name": "CAN_DataFrame.Dir",
+        "timestamps": [
+          0.25,
+          0.5
+        ],
+        "values": [
+          0.0,
+          1.0
+        ]
+      },
+      "values": [
+        0.0,
+        1.0
+      ]
+    },
+    "CAN_DataFrame.ID": {
+      "read": {
+        "name": "CAN_DataFrame.ID",
+        "timestamps": [
+          0.25,
+          0.5
+        ],
+        "values": [
+          2047.0,
+          536870911.0
+        ]
+      },
+      "values": [
+        2047.0,
+        536870911.0
+      ]
+    },
+    "CAN_ErrorFrame.BusChannel": {
+      "read": {
+        "name": "CAN_ErrorFrame.BusChannel",
+        "timestamps": [
+          0.75
+        ],
+        "values": [
+          3.0
+        ]
+      },
+      "values": [
+        3.0
       ]
     },
     "Count": {
@@ -1179,7 +1466,7 @@
         101.0
       ]
     },
-    "Speed group=4": {
+    "Speed group=9": {
       "read": "error: channel not found",
       "values": "error: channel not found"
     },

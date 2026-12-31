@@ -1,12 +1,13 @@
 //! Implementation of the MdfWriter struct split across several submodules
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::blocks::channel_block::ChannelBlock;
 use crate::error::MdfError;
 use crate::writer::mdf_writer::data::ChannelEncoder;
 use crate::writer::mdf_writer::vlsd::SignalStream;
 
+mod can;
 mod compress;
 /// Data blocks and records.
 pub mod data;
@@ -146,6 +147,8 @@ pub struct MdfWriter {
     /// open DT block emits its SD block.
     cg_channel_ids: HashMap<String, Vec<String>>,
     channel_map: HashMap<String, (String, usize)>,
+    /// The groups of `add_can_group`, whose channels are fixed.
+    can_groups: HashSet<String>,
     /// invalidation_bytes_nr configured for each channel group (captured from
     /// the `add_channel_group` closure). `start_data_block` includes these
     /// bytes (zero-filled) in the record layout so the declared record stride

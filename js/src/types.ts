@@ -173,6 +173,22 @@ export interface AttachmentInfo {
   md5?: string;
 }
 
+/** A CAN frame for `MdfWriter.writeCanFrame`. */
+export interface CanFrame {
+  /** Seconds since the start of the measurement. */
+  time: number;
+  /** Number of the CAN channel. By convention the first one is 1. */
+  busChannel: number;
+  /** The CAN ID, without a flag for extended ones. */
+  id: number;
+  /** Up to 8 bytes. */
+  data: Uint8Array;
+  /** The ID has 29 bits instead of 11 (default `false`). */
+  extended?: boolean;
+  /** The frame was transmitted, not received (default `false`). */
+  transmitted?: boolean;
+}
+
 /** Options of `MdfWriter.setChannelGroupSource`. */
 export interface SourceOptions {
   /** Name of the source, e.g. of the ECU or the bus. */

@@ -974,6 +974,40 @@ class MdfWriter:
         Append one record: one plain value per channel, in the order the
         channels were added (``float`` / ``int`` / ``str`` / ``bytes``).
         """
+    def add_can_group(self, frame_type: builtins.str, name: typing.Optional[builtins.str] = None) -> builtins.str:
+        r"""
+        Add a channel group for raw CAN frames, in the layout of ASAM bus
+        logging, and return its id. Then call :py:meth:`start_data_block` and
+        :py:meth:`write_can_frame`.
+        
+        Parameters
+        ----------
+        frame_type : str
+            ``"CAN_DataFrame"``, or ``"CAN_ErrorFrame"`` for error frames, which
+            belong in a group of their own.
+        name : Optional[str]
+            Name of the group; ``frame_type`` if not given.
+        """
+    def write_can_frame(self, group_id: builtins.str, time: builtins.float, bus_channel: builtins.int, id: builtins.int, data: bytes, extended: builtins.bool = False, transmitted: builtins.bool = False) -> None:
+        r"""
+        Append one CAN frame to a group of :py:meth:`add_can_group`.
+        
+        Parameters
+        ----------
+        group_id : str
+        time : float
+            Seconds since the start of the measurement.
+        bus_channel : int
+            Number of the CAN channel. By convention the first one is 1.
+        id : int
+            The CAN ID, without a flag for extended ones.
+        data : bytes
+            Up to 8 bytes.
+        extended : bool
+            The ID has 29 bits instead of 11.
+        transmitted : bool
+            The frame was transmitted, not received.
+        """
     def write_columns(self, group_id: builtins.str, columns: typing.Sequence[typing.Any]) -> None:
         r"""
         Append many records at once from one numpy array per channel (the fast

@@ -559,6 +559,93 @@ def test_asammdf_reads_units_comments_and_sources():
         cleanup(path)
 
 
+CAN_DATABASE = """VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_: ECU
+
+BO_ 291 Motor: 8 ECU
+ SG_ Speed : 0|16@1+ (0.5,-10) [0|0] "rpm" ECU
+ SG_ Torque : 23|12@0- (1,0) [0|0] "Nm" ECU
+
+BO_ 2566848768 Battery: 2 ECU
+ SG_ Voltage : 0|16@1+ (0.01,0) [0|0] "V" ECU
+"""
+
+
+def test_asammdf_reads_can_frames():
+    """asammdf takes the group for raw CAN traffic, returns the same frames and
+    decodes signals with a DBC, also from a file that is not finalized."""
+    path, database = tmp("can"), tmp("can") + ".dbc"
+    count = 500
+    # time, channel, ID, data, extended, transmitted
+    frames = []
+    for i in range(count):
+        motor = struct.pack("<H", i) + struct.pack(">h", (i - 250) << 4) + b"\xa5" * 4
+        extended = i % 3 == 0
+        frames.append((i * 0.01, 1 + i % 2, 0x18FF0100 if extended else 0x123,
+                       struct.pack("<H", i * 7) if extended else motor, extended, i % 5 == 0))
+    frames.append((count * 0.01, 1, 0x7FF, b"", False, False))
+    with open(database, "w") as f:
+        f.write(CAN_DATABASE)
+    try:
+        for compression in (False, True):
+            for finalized in (False, True):
+                w = mf4_rs.MdfWriter(path)
+                w.init_mdf_file()
+                w.set_compression(compression)
+                w.flush(True)
+                g = w.add_can_group("CAN_DataFrame")
+                errors = w.add_can_group("CAN_ErrorFrame")
+                w.start_data_block(g)
+                w.start_data_block(errors)
+                for i, (time, channel, id, data, extended, transmitted) in enumerate(frames):
+                    w.write_can_frame(g, time, channel, id, data, extended=extended, transmitted=transmitted)
+                    if i % 100 == 0:
+                        w.write_can_frame(errors, time, channel, 0, b"")
+                    if i == count // 2:
+                        w.flush(True)
+                if finalized:
+                    w.finalize()
+                else:
+                    w.flush(True)
+                    del w
+                with contextlib.closing(AsamMDF(path)) as mdf:
+                    buses = {int(bus): {int(id) for id in ids} for bus, ids in mdf.bus_logging_map["CAN"].items()}
+                    assert buses == {1: {0x123, 0x18FF0100, 0x7FF}, 2: {0x123, 0x18FF0100}}, buses
+                    signal = mdf.get("CAN_DataFrame")
+                    read = {name: signal.samples[f"CAN_DataFrame.{name}"] for name in
+                            ("BusChannel", "ID", "IDE", "DLC", "DataLength", "DataBytes", "Dir")}
+                    assert len(signal) == len(frames)
+                    for i, (time, channel, id, data, extended, transmitted) in enumerate(frames):
+                        assert signal.timestamps[i] == time
+                        actual = [int(read[name][i]) for name in ("BusChannel", "ID", "IDE", "DLC", "DataLength", "Dir")]
+                        assert actual == [channel, id, extended, len(data), len(data), transmitted], (i, actual)
+                        assert bytes(read["DataBytes"][i]) == data.ljust(8, b"\0"), i
+                    assert len(mdf.get("CAN_ErrorFrame")) == 6
+                    with contextlib.closing(mdf.extract_bus_logging({"CAN": [(database, 0)]})) as decoded:
+                        for channel in (1, 2):
+                            motor = [i for i in range(count) if i % 3 and 1 + i % 2 == channel]
+                            battery = [i for i in range(count) if i % 3 == 0 and 1 + i % 2 == channel]
+                            for name, rows, value in (
+                                ("Speed", motor, lambda i: i * 0.5 - 10),
+                                ("Torque", motor, lambda i: i - 250),
+                                ("Voltage", battery, lambda i: i * 7 * 0.01),
+                            ):
+                                found = [decoded.get(name, group=group, index=index)
+                                         for group, index in decoded.whereis(name)]
+                                expected = [value(i) for i in rows]
+                                assert any(len(s) == len(rows) and np.allclose(s.samples, expected)
+                                           and np.allclose(s.timestamps, [i * 0.01 for i in rows])
+                                           for s in found), (channel, name)
+    finally:
+        cleanup(path)
+        cleanup(database)
+
+
 def test_performance_write():
     """Performance sanity check for mf4-rs Python write (should complete in < 30s)."""
     import time
@@ -1018,6 +1105,7 @@ if __name__ == "__main__":
         ("file being written read by asammdf", test_asammdf_reads_file_being_written),
         ("file of a killed process", test_file_of_killed_process),
         ("MDF 4.00 files", test_mdf_400_files),
+        ("CAN frames read and decoded by asammdf", test_asammdf_reads_can_frames),
         ("unsorted logger file", test_unsorted_logger_file),
         ("real logger file", test_real_logger_file),
         ("performance: write", test_performance_write),

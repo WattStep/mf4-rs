@@ -1,6 +1,6 @@
 import { getWasmModule, type WasmMdfWriter } from "./wasm-module";
 import { asBytes } from "./signal-util";
-import type { AttachmentOptions, SourceOptions } from "./types";
+import type { AttachmentOptions, CanFrame, SourceOptions } from "./types";
 
 /**
  * A single record value: `number` for numeric channels, `string` for string
@@ -183,6 +183,21 @@ export class MdfWriter {
    */
   writeColumns(groupId: string, columns: ColumnValues[]): void {
     this.#wasm.writeColumns(groupId, columns);
+  }
+
+  /**
+   * Add a channel group for raw CAN frames, in the layout of ASAM bus logging,
+   * and return its id. Then call `startDataBlock` and `writeCanFrame`. Error
+   * frames belong in a group of their own. `name` defaults to `frameType`.
+   */
+  addCanGroup(frameType: "CAN_DataFrame" | "CAN_ErrorFrame", name?: string): string {
+    return this.#wasm.addCanGroup(frameType, name);
+  }
+
+  /** Append one CAN frame to a group of `addCanGroup`. */
+  writeCanFrame(groupId: string, frame: CanFrame): void {
+    const { time, busChannel, id, data, extended = false, transmitted = false } = frame;
+    this.#wasm.writeCanFrame(groupId, time, busChannel, id, asBytes(data), extended, transmitted);
   }
 
   /** Close the open `##DT` block for a channel group. Call once per group after all records. */

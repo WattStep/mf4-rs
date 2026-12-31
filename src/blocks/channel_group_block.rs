@@ -32,6 +32,13 @@ pub struct ChannelGroupBlock {
 /// which a channel of another group of the (unsorted) data group refers.
 pub const CG_FLAG_VLSD: u16 = 1;
 
+/// `cg_flags` bit 1: the records are bus events, such as CAN frames.
+pub(crate) const CG_FLAG_BUS_EVENT: u16 = 1 << 1;
+
+/// `cg_flags` bit 2, with bit 1: the bus events are as they were on the bus,
+/// not split up into signals.
+pub(crate) const CG_FLAG_PLAIN_BUS_EVENT: u16 = 1 << 2;
+
 /// Channel-group flag (MDF 4.2): the master channel is in the channel group
 /// referenced by [`ChannelGroupBlock::master_cg_addr`].
 pub const CG_FLAG_REMOTE_MASTER: u16 = 1 << 3;
